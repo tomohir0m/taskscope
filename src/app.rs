@@ -4339,14 +4339,22 @@ fn startup_status_pill(ui: &mut egui::Ui, enabled: bool, ja: bool, p: &Palette) 
     let painter = ui.painter();
     let draw_rect = rect.shrink(0.5);
     let (fill, border, fg) = if enabled {
-        (
-            if resp.hovered() { p.control_hover } else { p.selected_row },
-            if p.is_fluent { p.accent } else { p.rule_strong },
-            p.ink,
-        )
+        if p.is_fluent {
+            (
+                if resp.hovered() { p.control_hover } else { p.selected_row },
+                p.accent,
+                p.ink,
+            )
+        } else {
+            (
+                if resp.hovered() { p.control_hover } else { p.control_bg },
+                p.ink,
+                p.ink,
+            )
+        }
     } else {
         (
-            if resp.hovered() { p.control_hover } else { p.control_bg },
+            if resp.hovered() { p.control_hover } else { Color32::TRANSPARENT },
             p.hairline,
             p.ink_dim,
         )

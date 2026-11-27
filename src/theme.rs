@@ -393,8 +393,9 @@ pub fn apply_theme(ctx: &egui::Context, kind: ThemeKind) {
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.ink);
     visuals.widgets.hovered.rounding = r;
 
-    visuals.widgets.active.bg_fill = p.selected_row;
-    visuals.widgets.active.weak_bg_fill = p.selected_row;
+    let active_bg = if p.is_fluent { p.selected_row } else { p.control_hover };
+    visuals.widgets.active.bg_fill = active_bg;
+    visuals.widgets.active.weak_bg_fill = active_bg;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.rule_strong);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.ink);
     visuals.widgets.active.rounding = r;
