@@ -26,13 +26,23 @@ pub enum ProcessPriority {
 }
 
 impl ProcessPriority {
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Idle => "IDLE",
-            Self::BelowNormal => "BELOW",
-            Self::Normal => "NORMAL",
-            Self::AboveNormal => "ABOVE",
-            Self::High => "HIGH",
+    pub fn label(&self, ja: bool) -> &'static str {
+        if ja {
+            match self {
+                Self::Idle => "低",
+                Self::BelowNormal => "通常以下",
+                Self::Normal => "通常",
+                Self::AboveNormal => "通常以上",
+                Self::High => "高",
+            }
+        } else {
+            match self {
+                Self::Idle => "IDLE",
+                Self::BelowNormal => "BELOW",
+                Self::Normal => "NORMAL",
+                Self::AboveNormal => "ABOVE",
+                Self::High => "HIGH",
+            }
         }
     }
 
@@ -82,6 +92,7 @@ mod win_proc {
     use super::{ProcessExtraDetails, ProcessPriority};
     use std::ffi::c_void;
 
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
     const PROCESS_SET_INFORMATION: u32 = 0x0200;
     const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -101,6 +112,7 @@ mod win_proc {
             sys_mask: *mut usize,
         ) -> i32;
         fn SetProcessAffinityMask(handle: *mut c_void, proc_mask: usize) -> i32;
+        fn SetProcessWorkingSetSize(handle: *mut c_void, min_size: usize, max_size: usize) -> i32;
     }
 
     #[link(name = "ntdll")]
@@ -210,6 +222,39 @@ mod win_proc {
             }
         }
     }
+
+    pub fn trim_working_set(pid: u32) -> Result<(), String> {
+        unsafe {
+            let h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return Err(format!("ACCESS DENIED (PID {})", pid));
+            }
+            let ok = SetProcessWorkingSetSize(h, usize::MAX, usize::MAX);
+            CloseHandle(h);
+            if ok != 0 {
+                Ok(())
+            } else {
+                Err(format!("TRIM FAILED (PID {})", pid))
+            }
+        }
+    }
+}
+
+pub fn trim_process_working_set(pid: u32) -> Result<(), String> {
+    win_proc::trim_working_set(pid)
+}
+
+pub fn run_new_task(cmd_line: &str) -> Result<(), String> {
+    let trimmed = cmd_line.trim();
+    if trimmed.is_empty() {
+        return Err("コマンドを入力してください".into());
+    }
+    Command::new("cmd.exe")
+        .args(["/C", "start", "", trimmed])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("起動エラー: {}", e))?;
+    Ok(())
 }
 
 pub fn query_process_extra(pid: u32) -> ProcessExtraDetails {

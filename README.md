@@ -1,30 +1,37 @@
 # TASKSCOPE
 
-Lightweight, high-functionality Rust Task Manager for Windows featuring switchable **Swiss Monochrome (`NOIR` / `PAPER`)** and **Calm Windows 11 (`WIN11 DARK` / `WIN11 LIGHT`)** UI layouts & themes.
+Lightweight, high-functionality Rust Task Manager for Windows with **Japanese / English localization** and switchable **Swiss Monochrome (`NOIR` / `PAPER`)** and **Calm Windows 11 (`WIN11 DARK` / `WIN11 LIGHT`)** themes.
 
 ## Dual Aesthetic Modes
 
-- **Swiss Monochrome (`NOIR` / `PAPER`)**: Sharp `2px` architectural top-nav studio, subtle 26px dot-grid stage, hairline catalog rows, high-contrast black/white inversion.
-- **Calm Windows 11 (`WIN11 DARK` / `WIN11 LIGHT`)**: Left Fluent navigation sidebar (`184px`) with minimalist vector icons & vertical accent pill, soft Mica rounded cards (`8px`), calm muted blue accent, and `Segoe UI` typography.
+- **Swiss Monochrome (`NOIR` / `PAPER`)**: Sharp `2px` architectural top-nav studio, subtle 26px dot-grid stage, crisp bordered DataGrid rows, high-contrast black/white inversion.
+- **Calm Windows 11 (`WIN11 DARK` / `WIN11 LIGHT`)**: Left Fluent navigation sidebar (`184px`) with minimalist vector icons & vertical accent pill, crisp `4px` controls, `8px` Mica cards, neutral selection surfaces (zero blue-on-blue overlap), and warm-amber Task Manager heat cells.
 
 ## Features
 
-| Tab | Capabilities |
+| Tab | Highlights |
 |---|---|
-| **`PROCESSES`** | 60fps virtualized table (`FLAT` / `TREE` / `GROUP`), right-aligned tabular numbers with subtle CPU/RAM heat shading, **right-click context menu**, keyboard nav (`Ctrl+F`, `↑`/`↓`, `Del`, `Space`), live per-process sparklines, Handles, `x64`/`x86` arch, Priority control, **interactive CPU Core Affinity editor**, **Suspend / Resume**, 2-step safe End Task & Kill Tree |
-| **`PERFORMANCE`** | `01 OVERVIEW` (4-ch oscilloscope with Y-axis ticks & hover scrubber), `02 CORES` (**live sparkline inside every logical core**), `03 MEMORY` (stacked RAM/Swap + clickable top consumers), `04 GPU / IO` (NVIDIA GPU/VRAM/temp + dual-line Disk R/W & Net ↓/↑ oscilloscopes + storage volumes) + SVG/JSON export |
-| **`NETWORK`** | Proportional clipped TCP/UDP socket table with `ALL / LISTEN / ESTAB` filter, click to jump to owning process, right-click copy endpoint, adapter RX/TX totals |
-| **`STARTUP`** | Multi-column Windows Startup table (`HKCU/HKLM Run` & Startup folder) with instant filter, Copy command & Open folder |
-| **`ALERTS`** | Resource Guard spike monitor (configurable CPU/RAM thresholds) & process action log |
+| **プロセス (`PROCESSES`)** | Bordered DataGrid (`フラット / ツリー / グループ`), right-aligned tabular numbers with warm-amber CPU/RAM heat shading, right-click menu, **RAM Working Set Trim (`メモリ整理`)**, **Child Processes & Active Sockets in Inspector**, Priority & CPU Core Affinity editor, Suspend/Resume, safe 2-step End Task & Kill Tree |
+| **パフォーマンス (`PERFORMANCE`)** | `01 概要` (4-ch oscilloscope + hover scrubber), `02 コア` (live sparklines per logical core), `03 メモリ` (stacked RAM/Swap + clickable top consumers), `04 GPU / I/O` (NVIDIA GPU/VRAM/temp + Disk/Net dual graphs + storage volumes) + SVG/JSON export |
+| **ネットワーク (`NETWORK`)** | Bordered TCP/UDP socket DataGrid (`すべて / 待機中 / 接続済`), click to jump to owning process, right-click copy endpoint, adapter RX/TX totals |
+| **スタートアップ (`STARTUP`)** | Bordered Windows Startup DataGrid (`HKCU/HKLM Run` & Startup folder) with instant filter, Copy command & Open folder |
+| **アラート (`ALERTS`)** | Resource Guard spike monitor (configurable CPU/RAM thresholds) & process action history |
+
+### Additional Utilities
+- **Run New Task (`Ctrl+N`)**: Quick launcher modal with presets (`powershell`, `cmd`, `notepad`, `explorer`).
+- **Live Localization**: Switch seamlessly between **日本語** (default) and **English** from the top bar or Settings (`Ctrl+,`).
 
 ## Shortcuts
 
-- `Ctrl+F`: Focus process search
-- `↑` / `↓`: Navigate processes
-- `Del`: Trigger safe 2-step End Task
-- `Space`: Pause / resume sampling
-- `F5`: Force immediate refresh
-- `Ctrl+,`: Open / close Settings modal
+| Shortcut | Action |
+|---|---|
+| `Ctrl+F` | Focus process search |
+| `Ctrl+N` | Open Run New Task modal |
+| `↑` / `↓` | Navigate process list |
+| `Del` | Trigger safe 2-step End Task |
+| `Space` | Pause / resume sampling |
+| `F5` | Force immediate refresh |
+| `Ctrl+,` | Open / close Settings modal |
 
 ## Run
 

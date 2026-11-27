@@ -14,21 +14,39 @@ pub enum ThemeKind {
 }
 
 impl ThemeKind {
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Noir => "NOIR",
-            Self::Paper => "PAPER",
-            Self::Win11Dark => "WIN11 DARK",
-            Self::Win11Light => "WIN11 LIGHT",
+    pub fn label(&self, ja: bool) -> &'static str {
+        if ja {
+            match self {
+                Self::Noir => "モノクロ暗",
+                Self::Paper => "モノクロ明",
+                Self::Win11Dark => "Win11 ダーク",
+                Self::Win11Light => "Win11 ライト",
+            }
+        } else {
+            match self {
+                Self::Noir => "NOIR",
+                Self::Paper => "PAPER",
+                Self::Win11Dark => "WIN11 DARK",
+                Self::Win11Light => "WIN11 LIGHT",
+            }
         }
     }
 
-    pub fn short_label(&self) -> &'static str {
-        match self {
-            Self::Noir => "NOIR",
-            Self::Paper => "PAPER",
-            Self::Win11Dark => "W11 DARK",
-            Self::Win11Light => "W11 LIGHT",
+    pub fn short_label(&self, ja: bool) -> &'static str {
+        if ja {
+            match self {
+                Self::Noir => "NOIR",
+                Self::Paper => "PAPER",
+                Self::Win11Dark => "Win11 暗",
+                Self::Win11Light => "Win11 明",
+            }
+        } else {
+            match self {
+                Self::Noir => "NOIR",
+                Self::Paper => "PAPER",
+                Self::Win11Dark => "W11 DARK",
+                Self::Win11Light => "W11 LIGHT",
+            }
         }
     }
 
@@ -66,10 +84,10 @@ pub enum FontPreset {
 impl FontPreset {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::IbmPlex => "IBM PLEX",
-            Self::SpaceMono => "SPACE MONO",
-            Self::JetBrains => "JETBRAINS",
-            Self::Fluent => "SEGOE / FLUENT",
+            Self::IbmPlex => "IBM Plex",
+            Self::SpaceMono => "Space Mono",
+            Self::JetBrains => "JetBrains",
+            Self::Fluent => "Segoe UI",
         }
     }
 
@@ -78,7 +96,7 @@ impl FontPreset {
             Self::IbmPlex => "'IBM Plex Mono', 'JetBrains Mono', monospace",
             Self::SpaceMono => "'Space Mono', 'IBM Plex Mono', monospace",
             Self::JetBrains => "'JetBrains Mono', 'IBM Plex Mono', monospace",
-            Self::Fluent => "'Segoe UI', 'IBM Plex Mono', sans-serif",
+            Self::Fluent => "'Segoe UI', 'Yu Gothic UI', sans-serif",
         }
     }
 
@@ -117,7 +135,6 @@ pub fn apply_fonts(ctx: &egui::Context, preset: FontPreset) {
         FontData::from_static(FONT_JETBRAINS_MONO),
     );
 
-    // Optional Windows Segoe UI for calm Windows 11 Fluent mode
     let mut has_segoe = false;
     let segoe_path = PathBuf::from(r"C:\Windows\Fonts\segoeui.ttf");
     if segoe_path.exists() {
@@ -129,16 +146,15 @@ pub fn apply_fonts(ctx: &egui::Context, preset: FontPreset) {
         }
     }
 
-    // Modern Japanese fallback (M PLUS 1p -> Noto Sans JP -> BIZ UDGothic -> Yu Gothic)
+    // Modern Japanese font (M PLUS 1p -> Yu Gothic UI / Medium -> BIZ UDGothic)
     let mut jp_candidates: Vec<PathBuf> = Vec::new();
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
         let user_fonts = PathBuf::from(local_app).join(r"Microsoft\Windows\Fonts");
         jp_candidates.push(user_fonts.join("MPLUS1p-Medium.ttf"));
         jp_candidates.push(user_fonts.join("MPLUS1p-Regular.ttf"));
     }
-    jp_candidates.push(PathBuf::from(r"C:\Windows\Fonts\NotoSansJP-VF.ttf"));
-    jp_candidates.push(PathBuf::from(r"C:\Windows\Fonts\BIZ-UDGothicR.ttc"));
     jp_candidates.push(PathBuf::from(r"C:\Windows\Fonts\YuGothM.ttc"));
+    jp_candidates.push(PathBuf::from(r"C:\Windows\Fonts\BIZ-UDGothicR.ttc"));
     jp_candidates.push(PathBuf::from(r"C:\Windows\Fonts\meiryo.ttc"));
 
     let mut has_jp = false;
@@ -189,11 +205,18 @@ pub fn apply_fonts(ctx: &egui::Context, preset: FontPreset) {
 pub struct Palette {
     pub is_dark: bool,
     pub is_fluent: bool,
+    /// Control corner radius: 2px in Swiss Mono, crisp 4px in Win11 (WinUI 3 standard)
     pub radius: f32,
+    /// Card / Table container corner radius: 2px in Swiss Mono, calm 8px in Win11
     pub card_radius: f32,
     pub canvas: Color32,
     pub surface: Color32,
     pub card: Color32,
+    pub table_header: Color32,
+    pub row_alt: Color32,
+    pub selected_row: Color32,
+    pub control_bg: Color32,
+    pub control_hover: Color32,
     pub well: Color32,
     pub hover: Color32,
     pub hairline: Color32,
@@ -205,6 +228,8 @@ pub struct Palette {
     pub accent: Color32,
     pub accent_fg: Color32,
     pub accent_soft: Color32,
+    pub heat_low: Color32,
+    pub heat_high: Color32,
     pub warn: Color32,
     pub danger: Color32,
 }
@@ -216,21 +241,28 @@ impl ThemeKind {
                 is_dark: true,
                 is_fluent: false,
                 radius: 2.0,
-                card_radius: 3.0,
+                card_radius: 2.0,
                 canvas: Color32::from_rgb(6, 6, 7),
                 surface: Color32::from_rgb(11, 11, 13),
                 card: Color32::from_rgb(11, 11, 13),
+                table_header: Color32::from_rgb(16, 16, 19),
+                row_alt: Color32::from_rgb(13, 13, 16),
+                selected_row: Color32::from_rgb(245, 245, 247),
+                control_bg: Color32::from_rgb(15, 15, 18),
+                control_hover: Color32::from_rgb(26, 26, 31),
                 well: Color32::from_rgb(3, 3, 4),
-                hover: Color32::from_rgb(20, 20, 24),
-                hairline: Color32::from_rgb(30, 30, 35),
+                hover: Color32::from_rgb(22, 22, 27),
+                hairline: Color32::from_rgb(32, 32, 38),
                 rule_strong: Color32::from_rgb(64, 64, 74),
                 ink: Color32::from_rgb(245, 245, 247),
-                ink_mid: Color32::from_rgb(156, 156, 166),
-                ink_dim: Color32::from_rgb(86, 86, 96),
+                ink_mid: Color32::from_rgb(162, 162, 172),
+                ink_dim: Color32::from_rgb(94, 94, 105),
                 dot_grid: Color32::from_rgb(28, 28, 33),
                 accent: Color32::from_rgb(245, 245, 247),
                 accent_fg: Color32::from_rgb(6, 6, 7),
-                accent_soft: Color32::from_rgba_unmultiplied(245, 245, 247, 22),
+                accent_soft: Color32::from_rgba_unmultiplied(245, 245, 247, 20),
+                heat_low: Color32::from_rgba_unmultiplied(245, 245, 247, 16),
+                heat_high: Color32::from_rgba_unmultiplied(245, 245, 247, 42),
                 warn: Color32::from_rgb(210, 210, 218),
                 danger: Color32::from_rgb(245, 245, 247),
             },
@@ -238,69 +270,91 @@ impl ThemeKind {
                 is_dark: false,
                 is_fluent: false,
                 radius: 2.0,
-                card_radius: 3.0,
+                card_radius: 2.0,
                 canvas: Color32::from_rgb(244, 243, 238),
                 surface: Color32::from_rgb(250, 249, 246),
                 card: Color32::from_rgb(250, 249, 246),
+                table_header: Color32::from_rgb(239, 238, 232),
+                row_alt: Color32::from_rgb(246, 245, 241),
+                selected_row: Color32::from_rgb(12, 12, 14),
+                control_bg: Color32::from_rgb(248, 247, 243),
+                control_hover: Color32::from_rgb(233, 232, 225),
                 well: Color32::from_rgb(236, 235, 229),
-                hover: Color32::from_rgb(230, 229, 222),
+                hover: Color32::from_rgb(232, 231, 224),
                 hairline: Color32::from_rgb(214, 212, 204),
                 rule_strong: Color32::from_rgb(148, 146, 138),
                 ink: Color32::from_rgb(12, 12, 14),
                 ink_mid: Color32::from_rgb(84, 84, 90),
-                ink_dim: Color32::from_rgb(144, 142, 136),
+                ink_dim: Color32::from_rgb(142, 140, 134),
                 dot_grid: Color32::from_rgb(216, 214, 206),
                 accent: Color32::from_rgb(12, 12, 14),
                 accent_fg: Color32::from_rgb(248, 247, 243),
-                accent_soft: Color32::from_rgba_unmultiplied(12, 12, 14, 18),
+                accent_soft: Color32::from_rgba_unmultiplied(12, 12, 14, 16),
+                heat_low: Color32::from_rgba_unmultiplied(12, 12, 14, 14),
+                heat_high: Color32::from_rgba_unmultiplied(12, 12, 14, 34),
                 warn: Color32::from_rgb(64, 64, 70),
                 danger: Color32::from_rgb(12, 12, 14),
             },
-            // Calm, understated Windows 11 Mica Dark (serene slate + soft Fluent blue)
+            // Authentic Calm Windows 11 Dark (WinUI 3 Neutral Slate surfaces, ZERO blue-on-blue!)
             ThemeKind::Win11Dark => Palette {
                 is_dark: true,
                 is_fluent: true,
-                radius: 6.0,
+                radius: 4.0,
                 card_radius: 8.0,
-                canvas: Color32::from_rgb(26, 27, 31),     // Calm Mica base
-                surface: Color32::from_rgb(33, 34, 39),    // Elevated Mica pane
-                card: Color32::from_rgb(39, 40, 46),       // Soft Fluent card
-                well: Color32::from_rgb(21, 22, 26),       // Recessed chart well
-                hover: Color32::from_rgb(47, 49, 56),      // Subtle hover surface
-                hairline: Color32::from_rgb(52, 54, 62),   // Calm separator
-                rule_strong: Color32::from_rgb(74, 77, 88),
-                ink: Color32::from_rgb(241, 242, 245),
-                ink_mid: Color32::from_rgb(168, 173, 184),
-                ink_dim: Color32::from_rgb(112, 117, 130),
+                canvas: Color32::from_rgb(28, 28, 30),       // Calm Mica base (#1C1C1E)
+                surface: Color32::from_rgb(32, 32, 35),      // Calm sidebar / chrome (#202023)
+                card: Color32::from_rgb(38, 38, 42),         // Elevated WinUI card (#26262A)
+                table_header: Color32::from_rgb(44, 44, 49), // Crisp neutral header
+                row_alt: Color32::from_rgb(41, 41, 46),      // Subtle zebra stripe
+                selected_row: Color32::from_rgb(54, 56, 64), // Calm NEUTRAL selected row (NO blue wash!)
+                control_bg: Color32::from_rgb(45, 45, 50),   // Win11 Standard Control Fill
+                control_hover: Color32::from_rgb(56, 57, 63),
+                well: Color32::from_rgb(24, 24, 27),         // Recessed chart / input well
+                hover: Color32::from_rgb(49, 50, 56),
+                hairline: Color32::from_rgb(56, 57, 64),     // Subtle crisp border
+                rule_strong: Color32::from_rgb(78, 80, 90),
+                ink: Color32::from_rgb(243, 244, 246),
+                ink_mid: Color32::from_rgb(174, 178, 188),
+                ink_dim: Color32::from_rgb(122, 126, 138),
                 dot_grid: Color32::TRANSPARENT,
-                accent: Color32::from_rgb(118, 177, 244),  // Calm muted Win11 blue
-                accent_fg: Color32::from_rgb(16, 20, 28),
-                accent_soft: Color32::from_rgba_unmultiplied(118, 177, 244, 28),
-                warn: Color32::from_rgb(228, 182, 108),    // Calm soft amber
-                danger: Color32::from_rgb(232, 124, 124),  // Calm muted coral
+                accent: Color32::from_rgb(96, 165, 250),     // Calm Win11 accent (used sparingly!)
+                accent_fg: Color32::from_rgb(12, 15, 22),
+                accent_soft: Color32::from_rgba_unmultiplied(96, 165, 250, 22),
+                // Authentic Windows Task Manager warm amber heat tints (zero conflict with blue!)
+                heat_low: Color32::from_rgba_unmultiplied(217, 168, 84, 22),
+                heat_high: Color32::from_rgba_unmultiplied(224, 136, 64, 56),
+                warn: Color32::from_rgb(232, 184, 96),
+                danger: Color32::from_rgb(228, 108, 114),
             },
-            // Calm, clean Windows 11 Mica Light
+            // Authentic Calm Windows 11 Light (WinUI 3 Alabaster + Crisp White Cards)
             ThemeKind::Win11Light => Palette {
                 is_dark: false,
                 is_fluent: true,
-                radius: 6.0,
+                radius: 4.0,
                 card_radius: 8.0,
-                canvas: Color32::from_rgb(242, 243, 246),  // Calm Mica alabaster
-                surface: Color32::from_rgb(249, 250, 252), // Elevated sidebar/bar
-                card: Color32::from_rgb(255, 255, 255),    // Crisp white Fluent card
-                well: Color32::from_rgb(235, 237, 242),    // Soft recessed well
-                hover: Color32::from_rgb(232, 234, 240),
-                hairline: Color32::from_rgb(220, 223, 230),
-                rule_strong: Color32::from_rgb(184, 189, 200),
-                ink: Color32::from_rgb(24, 26, 31),
-                ink_mid: Color32::from_rgb(86, 92, 104),
-                ink_dim: Color32::from_rgb(134, 140, 152),
+                canvas: Color32::from_rgb(243, 243, 245),     // Calm Mica light (#F3F3F5)
+                surface: Color32::from_rgb(247, 247, 249),    // Sidebar / titlebar
+                card: Color32::from_rgb(255, 255, 255),       // Pure white card
+                table_header: Color32::from_rgb(247, 248, 250),
+                row_alt: Color32::from_rgb(250, 250, 252),
+                selected_row: Color32::from_rgb(234, 236, 242), // Calm NEUTRAL slate selection
+                control_bg: Color32::from_rgb(251, 251, 253),
+                control_hover: Color32::from_rgb(240, 241, 246),
+                well: Color32::from_rgb(240, 241, 245),
+                hover: Color32::from_rgb(242, 243, 247),
+                hairline: Color32::from_rgb(225, 227, 233),
+                rule_strong: Color32::from_rgb(190, 194, 204),
+                ink: Color32::from_rgb(26, 28, 34),
+                ink_mid: Color32::from_rgb(92, 97, 110),
+                ink_dim: Color32::from_rgb(138, 144, 158),
                 dot_grid: Color32::TRANSPARENT,
-                accent: Color32::from_rgb(15, 102, 182),   // Serene Win11 blue
+                accent: Color32::from_rgb(0, 103, 192),       // Official calm Win11 blue (#0067C0)
                 accent_fg: Color32::from_rgb(255, 255, 255),
-                accent_soft: Color32::from_rgba_unmultiplied(15, 102, 182, 22),
-                warn: Color32::from_rgb(180, 118, 28),
-                danger: Color32::from_rgb(196, 62, 68),
+                accent_soft: Color32::from_rgba_unmultiplied(0, 103, 192, 18),
+                heat_low: Color32::from_rgba_unmultiplied(234, 179, 76, 30),
+                heat_high: Color32::from_rgba_unmultiplied(228, 134, 52, 68),
+                warn: Color32::from_rgb(180, 110, 20),
+                danger: Color32::from_rgb(196, 52, 60),
             },
         }
     }
@@ -327,26 +381,31 @@ pub fn apply_theme(ctx: &egui::Context, kind: ThemeKind) {
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.ink);
     visuals.widgets.noninteractive.rounding = r;
 
-    visuals.widgets.inactive.bg_fill = p.well;
-    visuals.widgets.inactive.weak_bg_fill = p.well;
+    visuals.widgets.inactive.bg_fill = p.control_bg;
+    visuals.widgets.inactive.weak_bg_fill = p.control_bg;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.hairline);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.ink);
     visuals.widgets.inactive.rounding = r;
 
-    visuals.widgets.hovered.bg_fill = p.hover;
-    visuals.widgets.hovered.weak_bg_fill = p.hover;
+    visuals.widgets.hovered.bg_fill = p.control_hover;
+    visuals.widgets.hovered.weak_bg_fill = p.control_hover;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.rule_strong);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.ink);
     visuals.widgets.hovered.rounding = r;
 
-    visuals.widgets.active.bg_fill = p.accent;
-    visuals.widgets.active.weak_bg_fill = p.accent;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.accent_fg);
+    visuals.widgets.active.bg_fill = p.selected_row;
+    visuals.widgets.active.weak_bg_fill = p.selected_row;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.rule_strong);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.ink);
     visuals.widgets.active.rounding = r;
 
     visuals.selection.bg_fill = p.accent_soft;
     visuals.selection.stroke = Stroke::new(1.0_f32, p.accent);
+
+    // Clean crisp popup menu shadow/border (right-click menu)
+    visuals.popup_shadow = egui::Shadow::NONE;
+    visuals.window_rounding = Rounding::same(p.card_radius);
+    visuals.window_stroke = Stroke::new(1.0_f32, p.rule_strong);
 
     style.visuals = visuals;
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
@@ -355,7 +414,6 @@ pub fn apply_theme(ctx: &egui::Context, kind: ThemeKind) {
     ctx.set_style(style);
 }
 
-/// Paints subtle dot grid in Swiss Monochrome modes, or stays serene smooth Mica in Win11 modes.
 pub fn paint_stage_backdrop(painter: &egui::Painter, rect: Rect, p: &Palette) {
     if p.is_fluent {
         return;
@@ -376,7 +434,6 @@ pub fn paint_stage_backdrop(painter: &egui::Painter, rect: Rect, p: &Palette) {
     }
 }
 
-/// Container frame that adapts cleanly: hairline flat in Mono, soft elevated card in Win11.
 pub fn adaptive_section_frame(p: &Palette) -> Frame {
     if p.is_fluent {
         Frame::none()
@@ -391,14 +448,17 @@ pub fn adaptive_section_frame(p: &Palette) -> Frame {
     }
 }
 
+/// Clean segmented / filter tab switch.
+/// In Win11: NEUTRAL elevated pill + crisp ink text (ZERO blue-on-blue!).
+/// In Mono: Pure typographic text + crisp 1.5px bottom underline.
 pub fn typo_switch(ui: &mut egui::Ui, label: &str, active: bool, p: &Palette) -> bool {
     let font = if p.is_fluent {
-        FontId::proportional(11.0)
+        FontId::proportional(11.5)
     } else {
         FontId::monospace(10.5)
     };
     let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), p.ink);
-    let desired = Vec2::new(galley.size().x + if p.is_fluent { 14.0 } else { 6.0 }, 24.0);
+    let desired = Vec2::new(galley.size().x + if p.is_fluent { 16.0 } else { 8.0 }, 24.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -410,13 +470,21 @@ pub fn typo_switch(ui: &mut egui::Ui, label: &str, active: bool, p: &Palette) ->
             painter.rect(
                 rect,
                 Rounding::same(p.radius),
-                p.accent_soft,
-                Stroke::new(1.0_f32, with_alpha(p.accent, 90)),
+                p.selected_row,
+                Stroke::new(1.0_f32, p.rule_strong),
+            );
+            // Tiny crisp 2px bottom accent pip (never blue-on-blue fill!)
+            painter.line_segment(
+                [
+                    Pos2::new(rect.min.x + 8.0, rect.max.y - 1.5),
+                    Pos2::new(rect.max.x - 8.0, rect.max.y - 1.5),
+                ],
+                Stroke::new(2.0_f32, p.accent),
             );
         } else if resp.hovered() {
-            painter.rect_filled(rect, Rounding::same(p.radius), p.hover);
+            painter.rect_filled(rect, Rounding::same(p.radius), p.control_hover);
         }
-        let fg = if active { p.accent } else if resp.hovered() { p.ink } else { p.ink_mid };
+        let fg = if active || resp.hovered() { p.ink } else { p.ink_mid };
         painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
     } else {
         let fg = if active { p.ink } else if resp.hovered() { p.ink_mid } else { p.ink_dim };
@@ -434,20 +502,23 @@ pub fn typo_switch(ui: &mut egui::Ui, label: &str, active: bool, p: &Palette) ->
     resp.clicked()
 }
 
-pub fn action_btn(ui: &mut egui::Ui, label: &str, solid: bool, p: &Palette) -> bool {
+/// Crisp WinUI 3 / Swiss Mono button.
+/// `primary == true` uses solid accent with guaranteed high-contrast foreground (`accent_fg`).
+/// `selected_neutral == true` (for toggles/options) uses calm neutral elevated fill so blue NEVER stacks on blue.
+pub fn action_btn(ui: &mut egui::Ui, label: &str, primary: bool, p: &Palette) -> bool {
     let font = if p.is_fluent {
-        FontId::proportional(11.0)
+        FontId::proportional(11.5)
     } else {
         FontId::monospace(10.5)
     };
     let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), p.ink);
-    let desired = Vec2::new(galley.size().x + 20.0, 27.0);
+    let desired = Vec2::new(galley.size().x + 20.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let painter = ui.painter_at(rect);
-    let (fill, stroke_col, fg) = if solid {
+    let (fill, stroke_col, fg) = if primary {
         let bg = if resp.hovered() {
             blend(p.accent, p.canvas, 0.14)
         } else {
@@ -455,12 +526,12 @@ pub fn action_btn(ui: &mut egui::Ui, label: &str, solid: bool, p: &Palette) -> b
         };
         (bg, bg, p.accent_fg)
     } else if resp.hovered() {
-        (p.hover, p.rule_strong, p.ink)
+        (p.control_hover, p.rule_strong, p.ink)
     } else {
         (
-            if p.is_fluent { p.card } else { Color32::TRANSPARENT },
+            if p.is_fluent { p.control_bg } else { Color32::TRANSPARENT },
             p.hairline,
-            p.ink_mid,
+            if p.is_fluent { p.ink } else { p.ink_mid },
         )
     };
     painter.rect(
@@ -473,14 +544,39 @@ pub fn action_btn(ui: &mut egui::Ui, label: &str, solid: bool, p: &Palette) -> b
     resp.clicked()
 }
 
+/// Option / Toggle chip button: avoids heavy solid accent wash on multi-choice rows in Win11.
+pub fn toggle_btn(ui: &mut egui::Ui, label: &str, active: bool, p: &Palette) -> bool {
+    if !p.is_fluent {
+        return action_btn(ui, label, active, p);
+    }
+    let font = FontId::proportional(11.5);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), p.ink);
+    let desired = Vec2::new(galley.size().x + 18.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let painter = ui.painter_at(rect);
+    let (fill, border, fg) = if active {
+        (p.selected_row, p.accent, p.ink)
+    } else if resp.hovered() {
+        (p.control_hover, p.rule_strong, p.ink)
+    } else {
+        (p.control_bg, p.hairline, p.ink_mid)
+    };
+    painter.rect(rect, Rounding::same(p.radius), fill, Stroke::new(1.0_f32, border));
+    painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+    resp.clicked()
+}
+
 pub fn danger_btn(ui: &mut egui::Ui, label: &str, armed: bool, p: &Palette) -> bool {
     let font = if p.is_fluent {
-        FontId::proportional(11.0)
+        FontId::proportional(11.5)
     } else {
         FontId::monospace(10.5)
     };
     let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), p.ink);
-    let desired = Vec2::new(galley.size().x + 20.0, 27.0);
+    let desired = Vec2::new(galley.size().x + 20.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -489,16 +585,15 @@ pub fn danger_btn(ui: &mut egui::Ui, label: &str, armed: bool, p: &Palette) -> b
     let (fill, border, fg) = if armed {
         (p.danger, p.danger, p.accent_fg)
     } else if resp.hovered() {
-        (with_alpha(p.danger, 28), p.danger, p.ink)
+        (with_alpha(p.danger, 26), p.danger, p.ink)
     } else {
-        (Color32::TRANSPARENT, p.hairline, p.ink_mid)
+        (
+            if p.is_fluent { p.control_bg } else { Color32::TRANSPARENT },
+            p.hairline,
+            if p.is_fluent { p.ink } else { p.ink_mid },
+        )
     };
-    painter.rect(
-        rect,
-        Rounding::same(p.radius),
-        fill,
-        Stroke::new(1.0_f32, border),
-    );
+    painter.rect(rect, Rounding::same(p.radius), fill, Stroke::new(1.0_f32, border));
     painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
     resp.clicked()
 }
@@ -520,14 +615,22 @@ pub fn catalog_row(
 ) -> bool {
     let w = ui.available_width();
     let row_resp = Frame::none()
-        .inner_margin(Margin::symmetric(0.0, 5.5))
+        .inner_margin(Margin::symmetric(2.0, 5.5))
         .show(ui, |ui| {
             ui.set_width(w);
             ui.horizontal(|ui| {
                 ui.add_sized(
-                    [96.0, 16.0],
-                    egui::Label::new(RichText::new(key).monospace().size(9.5).color(p.ink_dim))
-                        .truncate(),
+                    [104.0, 16.0],
+                    egui::Label::new(
+                        RichText::new(key)
+                            .font(if p.is_fluent {
+                                FontId::proportional(11.0)
+                            } else {
+                                FontId::monospace(9.5)
+                            })
+                            .color(p.ink_dim),
+                    )
+                    .truncate(),
                 );
                 ui.add(
                     egui::Label::new(RichText::new(value).monospace().size(11.0).color(p.ink))
@@ -544,7 +647,7 @@ pub fn catalog_row(
             ui.painter().rect_filled(
                 r.rect.expand2(Vec2::new(4.0, 0.0)),
                 Rounding::same(p.radius),
-                p.accent_soft,
+                p.hover,
             );
         }
         r.clicked()
@@ -568,36 +671,30 @@ pub fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(r, g, bl)
 }
 
-/// Subtle Task-Manager heat tint for high CPU/Memory cells (calm amber/blue in Win11, clean luminance in Mono).
+/// Subtle warm amber heat-shading for Windows 11 (matching official Win11 Task Manager!)
+/// and clean monochrome luminance shading for NOIR / PAPER. Never blue-on-blue!
 pub fn heat_tint(ratio: f32, p: &Palette) -> Color32 {
     let r = ratio.clamp(0.0, 1.0);
-    if r < 0.08 {
+    if r < 0.06 {
         return Color32::TRANSPARENT;
     }
-    if p.is_fluent {
-        if r >= 0.55 {
-            with_alpha(p.warn, (24.0 + r * 44.0) as u8)
-        } else {
-            with_alpha(p.accent, (14.0 + r * 38.0) as u8)
-        }
+    if r >= 0.45 {
+        p.heat_high
     } else {
-        with_alpha(p.ink, (10.0 + r * 36.0) as u8)
+        p.heat_low
     }
 }
 
-/// Draws clean minimalist 14x14 vector icons for the calm Windows 11 left sidebar.
 pub fn draw_nav_icon(painter: &egui::Painter, rect: Rect, index: usize, color: Color32) {
     let s = Stroke::new(1.3_f32, color);
     let r = rect.shrink(1.5);
     match index {
-        // 0: Processes (3 crisp horizontal list rows)
         0 => {
             for k in 0..3 {
                 let y = r.min.y + 2.0 + k as f32 * ((r.height() - 4.0) / 2.0);
                 painter.line_segment([Pos2::new(r.min.x, y), Pos2::new(r.max.x, y)], s);
             }
         }
-        // 1: Performance (oscilloscope pulse line)
         1 => {
             let pts = vec![
                 Pos2::new(r.min.x, r.center().y + 1.0),
@@ -609,7 +706,6 @@ pub fn draw_nav_icon(painter: &egui::Painter, rect: Rect, index: usize, color: C
             ];
             painter.add(egui::Shape::line(pts, s));
         }
-        // 2: Network (2 opposite transfer arrows)
         2 => {
             let y1 = r.min.y + r.height() * 0.30;
             let y2 = r.min.y + r.height() * 0.72;
@@ -620,14 +716,12 @@ pub fn draw_nav_icon(painter: &egui::Painter, rect: Rect, index: usize, color: C
             painter.line_segment([Pos2::new(r.min.x + 3.0, y2 - 2.5), Pos2::new(r.min.x, y2)], s);
             painter.line_segment([Pos2::new(r.min.x + 3.0, y2 + 2.5), Pos2::new(r.min.x, y2)], s);
         }
-        // 3: Startup (power/launch square + upward arrow)
         3 => {
             painter.rect_stroke(r.shrink(0.5), Rounding::same(2.0), s);
             painter.line_segment([Pos2::new(r.center().x, r.max.y - 3.0), Pos2::new(r.center().x, r.min.y + 3.0)], s);
             painter.line_segment([Pos2::new(r.center().x - 2.5, r.min.y + 5.5), Pos2::new(r.center().x, r.min.y + 3.0)], s);
             painter.line_segment([Pos2::new(r.center().x + 2.5, r.min.y + 5.5), Pos2::new(r.center().x, r.min.y + 3.0)], s);
         }
-        // 4: Alerts (minimal bell/triangle)
         _ => {
             let pts = vec![
                 Pos2::new(r.center().x, r.min.y + 1.0),

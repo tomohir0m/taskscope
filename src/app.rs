@@ -1,14 +1,14 @@
 use crate::monitor::{
     format_duration, format_rate_kbs, kill_process_tree, kill_single_process, mask_path,
-    open_file_location, query_process_extra, resume_process, set_process_affinity,
-    set_process_priority, spawn_monitor_worker, suspend_process, MonitorShared, MonitorSnapshot,
-    ProcessEntry, ProcessExtraDetails, ProcessPriority,
+    open_file_location, query_process_extra, resume_process, run_new_task, set_process_affinity,
+    set_process_priority, spawn_monitor_worker, suspend_process, trim_process_working_set,
+    MonitorShared, MonitorSnapshot, ProcessEntry, ProcessExtraDetails, ProcessPriority,
 };
-use crate::store::{PerfVizMode, PersistedStore, RefreshRate};
+use crate::store::{Language, PerfVizMode, PersistedStore, RefreshRate};
 use crate::theme::{
     action_btn, adaptive_section_frame, apply_fonts, apply_theme, catalog_row, danger_btn,
-    draw_nav_icon, heat_tint, paint_stage_backdrop, rule, typo_switch, with_alpha, FontPreset,
-    Palette, ThemeKind,
+    draw_nav_icon, heat_tint, paint_stage_backdrop, rule, toggle_btn, typo_switch, with_alpha,
+    FontPreset, Palette, ThemeKind,
 };
 use crate::visuals::{draw_mini_sparkline, draw_perf_plate, generate_perf_svg};
 use egui::{
@@ -29,8 +29,16 @@ enum ActiveTab {
 }
 
 impl ActiveTab {
-    fn label(&self, fluent: bool) -> &'static str {
-        if fluent {
+    fn label(&self, ja: bool, fluent: bool) -> &'static str {
+        if ja {
+            match self {
+                Self::Processes => "プロセス",
+                Self::Performance => "パフォーマンス",
+                Self::Network => "ネットワーク",
+                Self::Startup => "スタートアップ",
+                Self::Alerts => "アラート",
+            }
+        } else if fluent {
             match self {
                 Self::Processes => "Processes",
                 Self::Performance => "Performance",
@@ -120,6 +128,11 @@ pub struct TaskscopeApp {
     tab: ActiveTab,
     settings_open: bool,
 
+    // Run New Task modal (Ctrl+N)
+    run_dialog_open: bool,
+    run_cmd_input: String,
+    focus_run_input: bool,
+
     // Process state
     proc_view: ProcViewMode,
     proc_filter: ProcFilter,
@@ -131,7 +144,7 @@ pub struct TaskscopeApp {
     expanded_groups: HashSet<String>,
     armed_kill_pid: Option<(u32, bool, Instant)>,
 
-    // Cached extra Windows process details (queried lazily every 1s for selected PID only!)
+    // Lazy extra Windows process details
     cached_extra: Option<(u32, ProcessExtraDetails, Instant)>,
     show_affinity_panel: bool,
 
@@ -168,6 +181,9 @@ impl TaskscopeApp {
             shared,
             tab: ActiveTab::Processes,
             settings_open: false,
+            run_dialog_open: false,
+            run_cmd_input: String::new(),
+            focus_run_input: false,
             proc_view: ProcViewMode::Flat,
             proc_filter: ProcFilter::All,
             sort_col: SortCol::Cpu,
@@ -185,6 +201,10 @@ impl TaskscopeApp {
             hover_telemetry: None,
             toast: None,
         }
+    }
+
+    fn ja(&self) -> bool {
+        self.store.settings.language.is_ja()
     }
 
     fn notify(&mut self, msg: impl Into<String>) {
@@ -237,6 +257,7 @@ impl TaskscopeApp {
     }
 
     fn toggle_pause(&mut self) {
+        let ja = self.ja();
         let next = if self.store.settings.refresh_rate == RefreshRate::Paused {
             RefreshRate::Sec1
         } else {
@@ -246,39 +267,55 @@ impl TaskscopeApp {
         self.store.save();
         self.sync_worker_settings();
         self.notify(if next == RefreshRate::Paused {
-            "SAMPLING PAUSED"
+            if ja { "更新を一時停止しました" } else { "SAMPLING PAUSED" }
+        } else if ja {
+            "更新を再開しました (1秒)"
         } else {
-            "SAMPLING RESUMED (1S)"
+            "SAMPLING RESUMED (1s)"
         });
     }
 
     fn execute_end_task(&mut self, pid: u32, name: &str) {
+        let ja = self.ja();
         match kill_single_process(pid) {
             Ok(_) => {
                 if let Ok(mut st) = self.shared.lock() {
-                    st.push_alert("KILLED", format!("{} [PID {}]", name, pid));
+                    st.push_alert(if ja { "終了" } else { "KILLED" }, format!("{} [PID {}]", name, pid));
                     st.force_refresh = true;
                 }
-                self.notify(format!("TERMINATED  ·  {} ({})", name, pid));
+                self.notify(if ja {
+                    format!("終了しました · {} ({})", name, pid)
+                } else {
+                    format!("TERMINATED · {} ({})", name, pid)
+                });
             }
             Err(e) => self.notify(e),
         }
     }
 
     fn execute_kill_tree(&mut self, pid: u32, name: &str, all_procs: &[ProcessEntry]) {
+        let ja = self.ja();
         match kill_process_tree(pid, all_procs) {
             Ok(n) => {
                 if let Ok(mut st) = self.shared.lock() {
-                    st.push_alert("KILL TREE", format!("{} [PID {}] ({} procs)", name, pid, n));
+                    st.push_alert(
+                        if ja { "ツリー終了" } else { "KILL TREE" },
+                        format!("{} [PID {}] ({}件)", name, pid, n),
+                    );
                     st.force_refresh = true;
                 }
-                self.notify(format!("TERMINATED {} PROCESSES", n));
+                self.notify(if ja {
+                    format!("{} 件のプロセスを終了しました", n)
+                } else {
+                    format!("TERMINATED {} PROCESSES", n)
+                });
             }
             Err(e) => self.notify(e),
         }
     }
 
     fn toggle_suspend(&mut self, pid: u32, name: &str, currently_suspended: bool) {
+        let ja = self.ja();
         let res = if currently_suspended {
             resume_process(pid)
         } else {
@@ -289,36 +326,45 @@ impl TaskscopeApp {
                 if let Ok(mut st) = self.shared.lock() {
                     st.suspended_pids.insert(pid, !currently_suspended);
                     st.push_alert(
-                        if currently_suspended { "RESUMED" } else { "SUSPENDED" },
+                        if currently_suspended {
+                            if ja { "再開" } else { "RESUMED" }
+                        } else if ja {
+                            "一時停止"
+                        } else {
+                            "SUSPENDED"
+                        },
                         format!("{} [PID {}]", name, pid),
                     );
                 }
-                self.notify(format!(
-                    "{}  ·  {} ({})",
-                    if currently_suspended { "RESUMED" } else { "SUSPENDED" },
-                    name,
-                    pid
-                ));
+                self.notify(if currently_suspended {
+                    if ja { format!("再開しました · {}", name) } else { format!("RESUMED · {}", name) }
+                } else if ja {
+                    format!("一時停止しました · {}", name)
+                } else {
+                    format!("SUSPENDED · {}", name)
+                });
             }
             Err(e) => self.notify(e),
         }
     }
 
     fn toggle_pin(&mut self, name: &str) {
+        let ja = self.ja();
         let key = name.to_lowercase();
         if !self.store.pinned_names.remove(&key) {
             self.store.pinned_names.insert(key);
-            self.notify(format!("PINNED  ·  {}", name));
+            self.notify(if ja { format!("ピン留めしました · {}", name) } else { format!("PINNED · {}", name) });
         } else {
-            self.notify(format!("UNPINNED  ·  {}", name));
+            self.notify(if ja { format!("ピン留め解除 · {}", name) } else { format!("UNPINNED · {}", name) });
         }
         self.store.save();
     }
 
     fn export_json_snapshot(&mut self) {
+        let ja = self.ja();
         let snap = self.shared.lock().ok().and_then(|s| s.snapshot.clone());
         let Some(snap) = snap else {
-            self.notify("NO SNAPSHOT READY");
+            self.notify(if ja { "データ待機中です" } else { "NO SNAPSHOT READY" });
             return;
         };
         let Some(path) = rfd::FileDialog::new()
@@ -332,8 +378,8 @@ impl TaskscopeApp {
             .map_err(|e| e.to_string())
             .and_then(|s| std::fs::write(&path, s).map_err(|e| e.to_string()))
         {
-            Ok(_) => self.notify(format!("EXPORTED  ·  {}", path.display())),
-            Err(e) => self.notify(format!("ERROR  ·  {}", e)),
+            Ok(_) => self.notify(format!("保存完了 · {}", path.display())),
+            Err(e) => self.notify(format!("エラー · {}", e)),
         }
     }
 
@@ -354,8 +400,8 @@ impl TaskscopeApp {
         };
         let svg = generate_perf_svg(&snap, &hist, p, self.store.settings.font_preset.svg_stack());
         match std::fs::write(&path, svg) {
-            Ok(_) => self.notify(format!("SAVED SVG  ·  {}", path.display())),
-            Err(e) => self.notify(format!("ERROR  ·  {}", e)),
+            Ok(_) => self.notify(format!("SVG保存完了 · {}", path.display())),
+            Err(e) => self.notify(format!("エラー · {}", e)),
         }
     }
 
@@ -602,23 +648,30 @@ impl eframe::App for TaskscopeApp {
         Self::handle_borderless_resize(ctx);
 
         let typing_in_text = ctx.wants_keyboard_input();
+        let any_modal = self.settings_open || self.run_dialog_open;
 
-        // Global shortcuts
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Comma)) {
             self.settings_open = !self.settings_open;
+            self.run_dialog_open = false;
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::N)) {
+            self.run_dialog_open = true;
+            self.settings_open = false;
+            self.focus_run_input = true;
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
             self.tab = ActiveTab::Processes;
             self.focus_search_requested = true;
         }
-        if self.settings_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if any_modal && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.settings_open = false;
+            self.run_dialog_open = false;
         }
         if ctx.input(|i| i.key_pressed(Key::F5)) {
             self.trigger_manual_refresh();
-            self.notify("REFRESHED");
+            self.notify(if self.ja() { "最新の状態に更新しました" } else { "REFRESHED" });
         }
-        if !typing_in_text && !self.settings_open && ctx.input(|i| i.key_pressed(Key::Space)) {
+        if !typing_in_text && !any_modal && ctx.input(|i| i.key_pressed(Key::Space)) {
             self.toggle_pause();
         }
 
@@ -636,6 +689,7 @@ impl eframe::App for TaskscopeApp {
         }
 
         let p = self.store.settings.theme.palette();
+        let ja = self.ja();
         self.hover_telemetry = None;
 
         let (snap_opt, history, core_history, alerts_count) = {
@@ -648,7 +702,7 @@ impl eframe::App for TaskscopeApp {
             )
         };
 
-        // 1. Borderless Titlebar (42px slim in Win11 mode, 48px nav-integrated in Mono mode)
+        // 1. Borderless Titlebar
         egui::TopBottomPanel::top("taskscope_titlebar")
             .exact_height(if p.is_fluent { 44.0 } else { 48.0 })
             .frame(
@@ -674,11 +728,11 @@ impl eframe::App for TaskscopeApp {
                 self.render_status_rail(ui, snap_opt.as_ref(), &p);
             });
 
-        // 3. Calm Windows 11 Left Navigation Sidebar (ONLY in Win11 themes!)
+        // 3. Calm Windows 11 Left Navigation Sidebar
         if p.is_fluent {
             egui::SidePanel::left("win11_sidebar")
                 .resizable(false)
-                .exact_width(184.0)
+                .exact_width(188.0)
                 .frame(
                     egui::Frame::none()
                         .fill(p.surface)
@@ -695,14 +749,18 @@ impl eframe::App for TaskscopeApp {
             .frame(egui::Frame::none().fill(p.canvas))
             .show(ctx, |ui| {
                 let full_rect = ui.available_rect_before_wrap();
-                let split_x = (full_rect.min.x + full_rect.width() * 0.60).round();
+                let split_x = (full_rect.min.x + full_rect.width() * 0.605).round();
                 let left_rect = Rect::from_min_max(full_rect.min, Pos2::new(split_x, full_rect.max.y));
                 let right_rect = Rect::from_min_max(Pos2::new(split_x + 1.0, full_rect.min.y), full_rect.max);
 
                 let Some(snap) = snap_opt.as_ref() else {
                     ui.vertical_centered(|ui| {
                         ui.add_space(full_rect.height() * 0.42);
-                        ui.label(RichText::new("INITIALIZING TELEMETRY...").monospace().size(12.0).color(p.ink_mid));
+                        ui.label(
+                            RichText::new(if ja { "システム情報を読み込んでいます..." } else { "INITIALIZING TELEMETRY..." })
+                                .size(12.5)
+                                .color(p.ink_mid),
+                        );
                     });
                     return;
                 };
@@ -712,22 +770,22 @@ impl eframe::App for TaskscopeApp {
                         paint_stage_backdrop(ui.painter(), left_rect, &p);
                         if !p.is_fluent {
                             ui.painter().rect_filled(right_rect, Rounding::ZERO, p.surface);
+                            ui.painter().line_segment(
+                                [Pos2::new(split_x, full_rect.min.y), Pos2::new(split_x, full_rect.max.y)],
+                                Stroke::new(1.0_f32, p.hairline),
+                            );
                         }
-                        ui.painter().line_segment(
-                            [Pos2::new(split_x, full_rect.min.y), Pos2::new(split_x, full_rect.max.y)],
-                            Stroke::new(1.0_f32, p.hairline),
-                        );
 
                         let mut left_ui = ui.new_child(
                             egui::UiBuilder::new()
-                                .max_rect(left_rect.shrink2(Vec2::new(20.0, 16.0)))
+                                .max_rect(left_rect.shrink2(Vec2::new(18.0, 16.0)))
                                 .layout(Layout::top_down(Align::LEFT)),
                         );
-                        self.render_processes_left(&mut left_ui, ctx, snap, !typing_in_text && !self.settings_open, &p);
+                        self.render_processes_left(&mut left_ui, ctx, snap, !typing_in_text && !any_modal, &p);
 
                         let mut right_ui = ui.new_child(
                             egui::UiBuilder::new()
-                                .max_rect(right_rect.shrink2(Vec2::new(20.0, 16.0)))
+                                .max_rect(right_rect.shrink2(Vec2::new(18.0, 16.0)))
                                 .layout(Layout::top_down(Align::LEFT)),
                         );
                         ScrollArea::vertical()
@@ -740,22 +798,22 @@ impl eframe::App for TaskscopeApp {
                         paint_stage_backdrop(ui.painter(), left_rect, &p);
                         if !p.is_fluent {
                             ui.painter().rect_filled(right_rect, Rounding::ZERO, p.surface);
+                            ui.painter().line_segment(
+                                [Pos2::new(split_x, full_rect.min.y), Pos2::new(split_x, full_rect.max.y)],
+                                Stroke::new(1.0_f32, p.hairline),
+                            );
                         }
-                        ui.painter().line_segment(
-                            [Pos2::new(split_x, full_rect.min.y), Pos2::new(split_x, full_rect.max.y)],
-                            Stroke::new(1.0_f32, p.hairline),
-                        );
 
                         let mut left_ui = ui.new_child(
                             egui::UiBuilder::new()
-                                .max_rect(left_rect.shrink2(Vec2::new(22.0, 16.0)))
+                                .max_rect(left_rect.shrink2(Vec2::new(20.0, 16.0)))
                                 .layout(Layout::top_down(Align::LEFT)),
                         );
                         self.render_performance_stage(&mut left_ui, snap, &history, &core_history, &p);
 
                         let mut right_ui = ui.new_child(
                             egui::UiBuilder::new()
-                                .max_rect(right_rect.shrink2(Vec2::new(20.0, 16.0)))
+                                .max_rect(right_rect.shrink2(Vec2::new(18.0, 16.0)))
                                 .layout(Layout::top_down(Align::LEFT)),
                         );
                         ScrollArea::vertical()
@@ -768,22 +826,22 @@ impl eframe::App for TaskscopeApp {
                         paint_stage_backdrop(ui.painter(), left_rect, &p);
                         if !p.is_fluent {
                             ui.painter().rect_filled(right_rect, Rounding::ZERO, p.surface);
+                            ui.painter().line_segment(
+                                [Pos2::new(split_x, full_rect.min.y), Pos2::new(split_x, full_rect.max.y)],
+                                Stroke::new(1.0_f32, p.hairline),
+                            );
                         }
-                        ui.painter().line_segment(
-                            [Pos2::new(split_x, full_rect.min.y), Pos2::new(split_x, full_rect.max.y)],
-                            Stroke::new(1.0_f32, p.hairline),
-                        );
 
                         let mut left_ui = ui.new_child(
                             egui::UiBuilder::new()
-                                .max_rect(left_rect.shrink2(Vec2::new(20.0, 16.0)))
+                                .max_rect(left_rect.shrink2(Vec2::new(18.0, 16.0)))
                                 .layout(Layout::top_down(Align::LEFT)),
                         );
                         self.render_network_left(&mut left_ui, ctx, snap, &p);
 
                         let mut right_ui = ui.new_child(
                             egui::UiBuilder::new()
-                                .max_rect(right_rect.shrink2(Vec2::new(20.0, 16.0)))
+                                .max_rect(right_rect.shrink2(Vec2::new(18.0, 16.0)))
                                 .layout(Layout::top_down(Align::LEFT)),
                         );
                         ScrollArea::vertical()
@@ -795,7 +853,7 @@ impl eframe::App for TaskscopeApp {
                     ActiveTab::Startup => {
                         let mut full_ui = ui.new_child(
                             egui::UiBuilder::new()
-                                .max_rect(full_rect.shrink2(Vec2::new(24.0, 18.0)))
+                                .max_rect(full_rect.shrink2(Vec2::new(22.0, 16.0)))
                                 .layout(Layout::top_down(Align::LEFT)),
                         );
                         self.render_startup_view(&mut full_ui, ctx, &p);
@@ -803,14 +861,13 @@ impl eframe::App for TaskscopeApp {
                     ActiveTab::Alerts => {
                         let mut full_ui = ui.new_child(
                             egui::UiBuilder::new()
-                                .max_rect(full_rect.shrink2(Vec2::new(24.0, 18.0)))
+                                .max_rect(full_rect.shrink2(Vec2::new(22.0, 16.0)))
                                 .layout(Layout::top_down(Align::LEFT)),
                         );
                         self.render_alerts_view(&mut full_ui, &p);
                     }
                 }
 
-                // 1px outer border around borderless window
                 let screen = ctx.screen_rect();
                 ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Foreground,
@@ -819,27 +876,35 @@ impl eframe::App for TaskscopeApp {
                 .rect_stroke(screen, Rounding::ZERO, Stroke::new(1.0_f32, p.hairline));
             });
 
-        // 5. Settings Modal
+        // 5. Modals
         if self.settings_open {
             self.render_settings_modal(ctx, &p);
         }
+        if self.run_dialog_open {
+            self.render_run_task_modal(ctx, &p);
+        }
 
-        // 6. Minimal Floating Toast
+        // 6. Crisp Floating Toast (neutral high-contrast card, never washed blue!)
         if let Some((msg, _)) = &self.toast {
             let screen = ctx.screen_rect();
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
                 egui::Id::new("toast_layer"),
             ));
-            let font = if p.is_fluent { FontId::proportional(11.0) } else { FontId::monospace(10.5) };
-            let galley = painter.layout_no_wrap(msg.clone(), font.clone(), p.accent_fg);
-            let toast_x = if p.is_fluent { 204.0 } else { 22.0 };
+            let font = if p.is_fluent || ja { FontId::proportional(11.5) } else { FontId::monospace(10.5) };
+            let (bg, fg, border) = if p.is_fluent {
+                (p.card, p.ink, p.rule_strong)
+            } else {
+                (p.accent, p.accent_fg, p.accent)
+            };
+            let galley = painter.layout_no_wrap(msg.clone(), font.clone(), fg);
+            let toast_x = if p.is_fluent { 206.0 } else { 22.0 };
             let box_rect = Rect::from_min_size(
                 Pos2::new(toast_x, screen.max.y - 66.0),
-                Vec2::new(galley.size().x + 24.0, 28.0),
+                Vec2::new(galley.size().x + 24.0, 30.0),
             );
-            painter.rect_filled(box_rect, Rounding::same(p.radius), p.accent);
-            painter.text(box_rect.center(), Align2::CENTER_CENTER, msg, font, p.accent_fg);
+            painter.rect(box_rect, Rounding::same(p.radius), bg, Stroke::new(1.0_f32, border));
+            painter.text(box_rect.center(), Align2::CENTER_CENTER, msg, font, fg);
         }
     }
 }
@@ -852,6 +917,7 @@ impl TaskscopeApp {
         alerts_count: usize,
         p: &Palette,
     ) {
+        let ja = self.ja();
         let bar_rect = ui.max_rect();
         let drag_resp = ui.interact(bar_rect, ui.id().with("title_drag"), Sense::click_and_drag());
         if drag_resp.drag_started_by(egui::PointerButton::Primary) {
@@ -863,7 +929,6 @@ impl TaskscopeApp {
         }
 
         ui.horizontal_centered(|ui| {
-            // Minimal Brand Mark
             let (mr, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
             let mp = ui.painter_at(mr);
             mp.rect_stroke(
@@ -883,21 +948,16 @@ impl TaskscopeApp {
             if p.is_fluent {
                 ui.label(RichText::new("Taskscope").size(13.0).strong().color(p.ink));
                 ui.add_space(10.0);
-                ui.label(
-                    RichText::new(self.tab.label(true))
-                        .size(12.0)
-                        .color(p.ink_dim),
-                );
+                ui.label(RichText::new(self.tab.label(ja, true)).size(12.0).color(p.ink_dim));
             } else {
                 ui.label(RichText::new("T A S K S C O P E").monospace().size(12.0).strong().color(p.ink));
-                ui.add_space(24.0);
-                // Swiss Monochrome top architectural tabs
+                ui.add_space(20.0);
                 for &tab in ActiveTab::all() {
                     let active = self.tab == tab;
                     let text = if tab == ActiveTab::Alerts && alerts_count > 0 {
-                        format!("ALERTS {:02}", alerts_count.min(99))
+                        format!("{} {}", tab.label(ja, false), alerts_count.min(99))
                     } else {
-                        tab.label(false).to_string()
+                        tab.label(ja, false).to_string()
                     };
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(98.0, 46.0), Sense::click());
                     if resp.hovered() {
@@ -908,7 +968,7 @@ impl TaskscopeApp {
                         rect.center(),
                         Align2::CENTER_CENTER,
                         text,
-                        FontId::monospace(10.0),
+                        if ja { FontId::proportional(11.5) } else { FontId::monospace(10.0) },
                         if active {
                             p.ink
                         } else if resp.hovered() {
@@ -948,25 +1008,24 @@ impl TaskscopeApp {
                     [sep.center_top(), sep.center_bottom()],
                     Stroke::new(1.0_f32, p.hairline),
                 );
-                ui.add_space(10.0);
+                ui.add_space(8.0);
 
                 if !p.is_fluent {
-                    if typo_switch(ui, "SETTINGS", self.settings_open, p) {
+                    if typo_switch(ui, if ja { "設定" } else { "SETTINGS" }, self.settings_open, p) {
                         self.settings_open = !self.settings_open;
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                 }
 
-                if typo_switch(ui, self.store.settings.theme.short_label(), false, p) {
+                if typo_switch(ui, self.store.settings.theme.short_label(ja), false, p) {
                     let next = self.store.settings.theme.next();
                     self.apply_theme_and_save(ctx, next);
-                    self.notify(format!("THEME  ·  {}", next.label()));
+                    self.notify(format!("テーマ: {}", next.label(ja)));
                 }
-                ui.add_space(6.0);
-                let rate_lbl = self.store.settings.refresh_rate.label();
+                ui.add_space(4.0);
                 if typo_switch(
                     ui,
-                    rate_lbl,
+                    self.store.settings.refresh_rate.short_label(),
                     self.store.settings.refresh_rate == RefreshRate::Paused,
                     p,
                 ) {
@@ -981,11 +1040,15 @@ impl TaskscopeApp {
                     self.store.save();
                     self.sync_worker_settings();
                 }
+                ui.add_space(4.0);
+                if typo_switch(ui, if ja { "+ 新規実行" } else { "+ RUN" }, self.run_dialog_open, p) {
+                    self.run_dialog_open = true;
+                    self.focus_run_input = true;
+                }
             });
         });
     }
 
-    /// Calm Windows 11 Left Navigation Rail with crisp vector icons & vertical accent pill
     fn render_win11_sidebar(
         &mut self,
         ui: &mut egui::Ui,
@@ -993,6 +1056,7 @@ impl TaskscopeApp {
         alerts_count: usize,
         p: &Palette,
     ) {
+        let ja = self.ja();
         let w = ui.available_width();
         for &tab in ActiveTab::all() {
             let active = self.tab == tab;
@@ -1002,15 +1066,14 @@ impl TaskscopeApp {
             }
             let painter = ui.painter_at(rect);
             if active {
-                painter.rect_filled(rect, Rounding::same(p.radius), p.hover);
-                // Iconic calm Windows 11 3px vertical accent indicator pill
+                painter.rect_filled(rect, Rounding::same(p.radius), p.selected_row);
                 painter.rect_filled(
                     Rect::from_min_size(Pos2::new(rect.min.x + 2.0, rect.min.y + 9.0), Vec2::new(3.0, 18.0)),
                     Rounding::same(1.5),
                     p.accent,
                 );
             } else if resp.hovered() {
-                painter.rect_filled(rect, Rounding::same(p.radius), with_alpha(p.hover, 150));
+                painter.rect_filled(rect, Rounding::same(p.radius), p.hover);
             }
 
             let icon_rect = Rect::from_center_size(
@@ -1022,7 +1085,7 @@ impl TaskscopeApp {
             painter.text(
                 Pos2::new(rect.min.x + 38.0, rect.center().y),
                 Align2::LEFT_CENTER,
-                tab.label(true),
+                tab.label(ja, true),
                 FontId::proportional(12.5),
                 fg,
             );
@@ -1032,7 +1095,7 @@ impl TaskscopeApp {
                     Align2::RIGHT_CENTER,
                     format!("{}", alerts_count.min(99)),
                     FontId::monospace(10.0),
-                    p.accent,
+                    p.ink_mid,
                 );
             }
             if resp.clicked() {
@@ -1041,14 +1104,15 @@ impl TaskscopeApp {
             ui.add_space(2.0);
         }
 
-        // Bottom Settings button in sidebar (authentic Windows 11 Task Manager placement!)
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
             if resp.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             let painter = ui.painter_at(rect);
-            if self.settings_open || resp.hovered() {
+            if self.settings_open {
+                painter.rect_filled(rect, Rounding::same(p.radius), p.selected_row);
+            } else if resp.hovered() {
                 painter.rect_filled(rect, Rounding::same(p.radius), p.hover);
             }
             painter.circle_stroke(
@@ -1064,7 +1128,7 @@ impl TaskscopeApp {
             painter.text(
                 Pos2::new(rect.min.x + 38.0, rect.center().y),
                 Align2::LEFT_CENTER,
-                "Settings",
+                if ja { "設定" } else { "Settings" },
                 FontId::proportional(12.5),
                 if self.settings_open { p.ink } else { p.ink_mid },
             );
@@ -1077,6 +1141,7 @@ impl TaskscopeApp {
     }
 
     fn render_status_rail(&self, ui: &mut egui::Ui, snap: Option<&MonitorSnapshot>, p: &Palette) {
+        let ja = self.ja();
         ui.horizontal_centered(|ui| {
             let left = if let Some(s) = snap {
                 let ram_pct = if s.ram_total_gb > 0.0 {
@@ -1084,16 +1149,27 @@ impl TaskscopeApp {
                 } else {
                     0.0
                 };
-                format!(
-                    "CPU {:.1}%  ·  RAM {:.1}% ({:.1} GB)  ·  PROCS {}  ·  UP {}",
-                    s.cpu_total_pct,
-                    ram_pct,
-                    s.ram_used_gb,
-                    s.processes.len(),
-                    format_duration(s.uptime_secs)
-                )
+                if ja {
+                    format!(
+                        "CPU {:.1}%  ·  メモリ {:.1}% ({:.1} GB)  ·  プロセス {}  ·  稼働 {}",
+                        s.cpu_total_pct,
+                        ram_pct,
+                        s.ram_used_gb,
+                        s.processes.len(),
+                        format_duration(s.uptime_secs)
+                    )
+                } else {
+                    format!(
+                        "CPU {:.1}%  ·  RAM {:.1}% ({:.1} GB)  ·  PROCS {}  ·  UP {}",
+                        s.cpu_total_pct,
+                        ram_pct,
+                        s.ram_used_gb,
+                        s.processes.len(),
+                        format_duration(s.uptime_secs)
+                    )
+                }
             } else {
-                "SAMPLING...".into()
+                "...".into()
             };
             ui.label(RichText::new(left).monospace().size(9.5).color(p.ink_dim));
 
@@ -1102,10 +1178,13 @@ impl TaskscopeApp {
                     ui.label(RichText::new(t).monospace().size(9.5).color(p.ink));
                 } else {
                     ui.label(
-                        RichText::new("CTRL+F SEARCH  ·  SPACE PAUSE  ·  RIGHT-CLICK MENU")
-                            .monospace()
-                            .size(9.0)
-                            .color(p.ink_dim),
+                        RichText::new(if ja {
+                            "Ctrl+F 検索  ·  Ctrl+N 新規実行  ·  右クリック 操作"
+                        } else {
+                            "CTRL+F SEARCH  ·  CTRL+N RUN  ·  RIGHT-CLICK MENU"
+                        })
+                        .size(9.5)
+                        .color(p.ink_dim),
                     );
                 }
             });
@@ -1113,7 +1192,7 @@ impl TaskscopeApp {
     }
 
     // -----------------------------------------------------------------------
-    // TAB 1: PROCESSES (2-Row Zero-Collision Bar + Clipped Tabular Table + Context Menu)
+    // TAB 1: PROCESSES (True Bordered DataGrid Table + Heat Shading + Context Menu)
     // -----------------------------------------------------------------------
     fn render_processes_left(
         &mut self,
@@ -1123,23 +1202,23 @@ impl TaskscopeApp {
         allow_nav_keys: bool,
         p: &Palette,
     ) {
+        let ja = self.ja();
         let ram_pct = if snap.ram_total_gb > 0.0 {
             (snap.ram_used_gb / snap.ram_total_gb * 100.0) as f32
         } else {
             0.0
         };
 
-        // Top 4-Card KPI Strip (exact calculated spacing, zero uneven columns!)
         let kpi_gap = 8.0_f32;
         let kpi_w = (ui.available_width() - kpi_gap * 3.0) / 4.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = kpi_gap;
-            kpi_metric(ui, kpi_w, if p.is_fluent { "CPU" } else { "CPU" }, &format!("{:.1}%", snap.cpu_total_pct), snap.cpu_total_pct / 100.0, p);
-            kpi_metric(ui, kpi_w, if p.is_fluent { "Memory" } else { "MEMORY" }, &format!("{:.1} GB", snap.ram_used_gb), ram_pct / 100.0, p);
+            kpi_metric(ui, kpi_w, "CPU", &format!("{:.1}%", snap.cpu_total_pct), snap.cpu_total_pct / 100.0, p);
+            kpi_metric(ui, kpi_w, if ja { "メモリ" } else { "MEMORY" }, &format!("{:.1} GB", snap.ram_used_gb), ram_pct / 100.0, p);
             kpi_metric(
                 ui,
                 kpi_w,
-                if p.is_fluent { "Disk I/O" } else { "DISK IO" },
+                if ja { "ディスク" } else { "DISK IO" },
                 &format_rate_kbs(snap.disk_read_kbs + snap.disk_write_kbs),
                 ((snap.disk_read_kbs + snap.disk_write_kbs) / 20_480.0).min(1.0) as f32,
                 p,
@@ -1147,7 +1226,7 @@ impl TaskscopeApp {
             kpi_metric(
                 ui,
                 kpi_w,
-                if p.is_fluent { "Network" } else { "NETWORK" },
+                if ja { "通信" } else { "NETWORK" },
                 &format_rate_kbs(snap.net_rx_kbs + snap.net_tx_kbs),
                 ((snap.net_rx_kbs + snap.net_tx_kbs) / 10_240.0).min(1.0) as f32,
                 p,
@@ -1156,26 +1235,30 @@ impl TaskscopeApp {
 
         ui.add_space(10.0);
 
-        // Clean 2-Row Toolbar (Zero Collisions at Any Window Width!)
+        // Row 1: Search + View Mode (一覧 / ツリー / グループ)
         ui.horizontal(|ui| {
-            let search_w = (ui.available_width() - 205.0).max(150.0);
+            let search_w = (ui.available_width() - 220.0).max(150.0);
             let search_resp = ui.add(
                 TextEdit::singleline(&mut self.search_query)
-                    .font(if p.is_fluent { FontId::proportional(11.5) } else { FontId::monospace(11.0) })
+                    .font(FontId::proportional(12.0))
                     .desired_width(search_w)
-                    .hint_text("Search name, PID, or command (Ctrl+F)"),
+                    .hint_text(if ja {
+                        "プロセス名・PID・コマンドで検索 (Ctrl+F)"
+                    } else {
+                        "Search name, PID, or command (Ctrl+F)"
+                    }),
             );
             if self.focus_search_requested {
                 search_resp.request_focus();
                 self.focus_search_requested = false;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                for (lbl, vm) in [
-                    ("GROUP", ProcViewMode::Grouped),
-                    ("TREE", ProcViewMode::Tree),
-                    ("FLAT", ProcViewMode::Flat),
+                for (lbl_ja, lbl_en, vm) in [
+                    ("グループ", "GROUP", ProcViewMode::Grouped),
+                    ("ツリー", "TREE", ProcViewMode::Tree),
+                    ("一覧", "FLAT", ProcViewMode::Flat),
                 ] {
-                    if typo_switch(ui, lbl, self.proc_view == vm, p) {
+                    if typo_switch(ui, if ja { lbl_ja } else { lbl_en }, self.proc_view == vm, p) {
                         self.proc_view = vm;
                     }
                 }
@@ -1191,28 +1274,33 @@ impl TaskscopeApp {
             .unwrap_or_default();
         let rows = self.build_display_rows(&snap.processes, &suspended);
 
+        // Row 2: Quick Filters + Count
         ui.horizontal(|ui| {
-            for (lbl, pf) in [
-                ("ALL", ProcFilter::All),
-                ("ACTIVE", ProcFilter::ActiveCpu),
-                ("MEM+", ProcFilter::HighMem),
-                ("PINNED", ProcFilter::Pinned),
+            for (lbl_ja, lbl_en, pf) in [
+                ("すべて", "ALL", ProcFilter::All),
+                ("稼働中", "ACTIVE", ProcFilter::ActiveCpu),
+                ("高メモリ", "MEM+", ProcFilter::HighMem),
+                ("ピン留め", "PINNED", ProcFilter::Pinned),
             ] {
-                if typo_switch(ui, lbl, self.proc_filter == pf, p) {
+                if typo_switch(ui, if ja { lbl_ja } else { lbl_en }, self.proc_filter == pf, p) {
                     self.proc_filter = pf;
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    RichText::new(format!("{} / {} procs", rows.len(), snap.processes.len()))
-                        .monospace()
-                        .size(9.5)
-                        .color(p.ink_dim),
+                    RichText::new(if ja {
+                        format!("{} / {} 件", rows.len(), snap.processes.len())
+                    } else {
+                        format!("{} / {} procs", rows.len(), snap.processes.len())
+                    })
+                    .monospace()
+                    .size(9.5)
+                    .color(p.ink_dim),
                 );
             });
         });
 
-        // Keyboard Up/Down & Delete navigation
+        // Keyboard Navigation
         if allow_nav_keys && !rows.is_empty() {
             if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
                 let cur = self.selected_pid.and_then(|sp| rows.iter().position(|r| r.pid == sp));
@@ -1234,34 +1322,18 @@ impl TaskscopeApp {
                             self.execute_end_task(sp, &nm);
                         } else {
                             self.armed_kill_pid = Some((sp, false, Instant::now()));
-                            self.notify(format!("PRESS DEL AGAIN TO END {} ({})", pr.name, sp));
+                            self.notify(if ja {
+                                format!("もう一度 Delete を押すと {} ({}) を終了します", pr.name, sp)
+                            } else {
+                                format!("PRESS DEL AGAIN TO END {} ({})", pr.name, sp)
+                            });
                         }
                     }
                 }
             }
         }
 
-        ui.add_space(6.0);
-        rule(ui, p);
-
-        // Exact Tabular Column Geometry (right-aligned numbers, clipped process name!)
-        let avail_w = ui.available_width();
-        let col_disk_w = 78.0_f32;
-        let col_mem_w = 88.0_f32;
-        let col_cpu_w = 68.0_f32;
-        let col_pid_w = 64.0_f32;
-        let col_name_w = (avail_w - col_pid_w - col_cpu_w - col_mem_w - col_disk_w).max(110.0);
-
-        // Column Headers
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            sort_header(ui, "PROCESS", col_name_w, false, SortCol::Name, &mut self.sort_col, &mut self.sort_desc, p);
-            sort_header(ui, "PID", col_pid_w, true, SortCol::Pid, &mut self.sort_col, &mut self.sort_desc, p);
-            sort_header(ui, "CPU", col_cpu_w, true, SortCol::Cpu, &mut self.sort_col, &mut self.sort_desc, p);
-            sort_header(ui, "MEMORY", col_mem_w, true, SortCol::Memory, &mut self.sort_col, &mut self.sort_desc, p);
-            sort_header(ui, "DISK", col_disk_w, true, SortCol::Disk, &mut self.sort_col, &mut self.sort_desc, p);
-        });
-        rule(ui, p);
+        ui.add_space(8.0);
 
         if self.selected_pid.is_none() {
             if let Some(first) = rows.first() {
@@ -1269,12 +1341,12 @@ impl TaskscopeApp {
             }
         }
 
-        // Context Menu Deferred Action
         enum CtxAction {
             End(u32, String),
             KillTree(u32, String),
             ToggleSuspend(u32, String, bool),
             TogglePin(String),
+            TrimMem(u32, String),
             OpenFolder(u32),
             CopyPid(u32),
             CopyPath(u32),
@@ -1282,204 +1354,287 @@ impl TaskscopeApp {
         }
         let mut pending_ctx: Option<CtxAction> = None;
 
-        // Virtualized 60fps Process Table
-        let row_h = 28.0_f32;
-        let total_ram_mb = (snap.ram_total_gb * 1024.0).max(1024.0);
+        // --- TRUE BORDERED DATAGRID TABLE CONTAINER ---
+        egui::Frame::none()
+            .fill(p.card)
+            .stroke(Stroke::new(1.0_f32, p.hairline))
+            .rounding(Rounding::same(p.card_radius))
+            .inner_margin(egui::Margin::same(1.0))
+            .show(ui, |ui| {
+                let avail_w = ui.available_width();
+                let col_disk_w = 82.0_f32;
+                let col_mem_w = 90.0_f32;
+                let col_cpu_w = 70.0_f32;
+                let col_pid_w = 64.0_f32;
+                let col_name_w = (avail_w - col_pid_w - col_cpu_w - col_mem_w - col_disk_w).max(110.0);
 
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, rows.len(), |ui, row_range| {
-                for idx in row_range {
-                    let row = &rows[idx];
-                    let selected = self.selected_pid == Some(row.pid) && !row.is_group_header;
-                    let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::click());
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    let painter = ui.painter_at(rect);
+                // Sticky Elevated Table Header Bar with Vertical Column Dividers
+                let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 30.0), Sense::hover());
+                let hp = ui.painter_at(hdr_rect);
+                hp.rect_filled(
+                    hdr_rect,
+                    Rounding {
+                        nw: p.card_radius,
+                        ne: p.card_radius,
+                        sw: 0.0,
+                        se: 0.0,
+                    },
+                    p.table_header,
+                );
+                hp.line_segment([hdr_rect.left_bottom(), hdr_rect.right_bottom()], Stroke::new(1.0_f32, p.rule_strong));
 
-                    // Column X boundaries
-                    let x_name = rect.min.x;
-                    let x_pid = x_name + col_name_w;
-                    let x_cpu = x_pid + col_pid_w;
-                    let x_mem = x_cpu + col_cpu_w;
-                    let x_disk = x_mem + col_mem_w;
-
-                    // Subtle Heat Shading on CPU & Memory cells (when not selected)
-                    if !selected {
-                        let cpu_tint = heat_tint((row.cpu_pct / 50.0).min(1.0), p);
-                        if cpu_tint != Color32::TRANSPARENT {
-                            painter.rect_filled(
-                                Rect::from_min_max(Pos2::new(x_cpu, rect.min.y + 1.0), Pos2::new(x_mem, rect.max.y - 1.0)),
-                                Rounding::ZERO,
-                                cpu_tint,
-                            );
-                        }
-                        let mem_tint = heat_tint(((row.memory_mb / total_ram_mb) * 6.0).min(1.0) as f32, p);
-                        if mem_tint != Color32::TRANSPARENT {
-                            painter.rect_filled(
-                                Rect::from_min_max(Pos2::new(x_mem, rect.min.y + 1.0), Pos2::new(x_disk, rect.max.y - 1.0)),
-                                Rounding::ZERO,
-                                mem_tint,
-                            );
-                        }
-                    }
-
-                    // Row Selection / Hover Highlight
-                    if selected {
-                        painter.rect_filled(
-                            rect,
-                            Rounding::same(p.radius),
-                            if p.is_fluent { p.accent_soft } else { p.accent },
-                        );
-                        if p.is_fluent {
-                            painter.rect_filled(
-                                Rect::from_min_size(Pos2::new(rect.min.x, rect.min.y + 5.0), Vec2::new(3.0, rect.height() - 10.0)),
-                                Rounding::same(1.5),
-                                p.accent,
-                            );
-                        }
-                    } else if resp.hovered() {
-                        painter.rect_filled(rect, Rounding::same(p.radius), p.hover);
-                    }
-
-                    let fg_main = if selected && !p.is_fluent { p.accent_fg } else { p.ink };
-                    let fg_sub = if selected && !p.is_fluent {
-                        with_alpha(p.accent_fg, 195)
-                    } else {
-                        p.ink_mid
-                    };
-                    let fg_dim = if selected && !p.is_fluent {
-                        with_alpha(p.accent_fg, 155)
-                    } else {
-                        p.ink_dim
-                    };
-
-                    // Name column (strictly clipped to col_name_w!)
-                    let mut disp_name = format!("{}{}", row.prefix, row.name);
-                    if row.group_count > 1 {
-                        disp_name.push_str(&format!(" ({})", row.group_count));
-                    }
-                    if row.is_suspended {
-                        disp_name.push_str(" [PAUSED]");
-                    } else if row.is_pinned {
-                        disp_name.push_str(" ●");
-                    }
-                    let name_clip = Rect::from_min_max(
-                        Pos2::new(x_name + 8.0, rect.min.y),
-                        Pos2::new(x_pid - 6.0, rect.max.y),
+                // Vertical header dividers
+                let col_xs = [
+                    hdr_rect.min.x + col_name_w,
+                    hdr_rect.min.x + col_name_w + col_pid_w,
+                    hdr_rect.min.x + col_name_w + col_pid_w + col_cpu_w,
+                    hdr_rect.min.x + col_name_w + col_pid_w + col_cpu_w + col_mem_w,
+                ];
+                for &vx in &col_xs {
+                    hp.line_segment(
+                        [Pos2::new(vx, hdr_rect.min.y + 5.0), Pos2::new(vx, hdr_rect.max.y - 5.0)],
+                        Stroke::new(1.0_f32, p.hairline),
                     );
-                    let cy = rect.center().y;
-                    painter.with_clip_rect(name_clip).text(
-                        Pos2::new(x_name + 8.0, cy),
-                        Align2::LEFT_CENTER,
-                        disp_name,
-                        FontId::proportional(11.5),
-                        fg_main,
-                    );
+                }
 
-                    // Right-aligned tabular numeric columns (razor-sharp vertical alignment!)
-                    painter.text(
-                        Pos2::new(x_cpu - 8.0, cy),
-                        Align2::RIGHT_CENTER,
-                        if row.is_group_header { "—".into() } else { row.pid.to_string() },
-                        FontId::monospace(10.0),
-                        fg_dim,
-                    );
-                    painter.text(
-                        Pos2::new(x_mem - 8.0, cy),
-                        Align2::RIGHT_CENTER,
-                        format!("{:.1}%", row.cpu_pct),
-                        FontId::monospace(10.5),
-                        if row.cpu_pct >= 15.0 { fg_main } else { fg_sub },
-                    );
-                    painter.text(
-                        Pos2::new(x_disk - 8.0, cy),
-                        Align2::RIGHT_CENTER,
-                        format!("{:.1} MB", row.memory_mb),
-                        FontId::monospace(10.5),
-                        if row.memory_mb >= 500.0 { fg_main } else { fg_sub },
-                    );
-                    painter.text(
-                        Pos2::new(rect.max.x - 8.0, cy),
-                        Align2::RIGHT_CENTER,
-                        format_rate_kbs(row.disk_kbs),
-                        FontId::monospace(10.0),
-                        fg_dim,
-                    );
+                // Interactive header click targets overlaid on hdr_rect
+                let mut hdr_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(hdr_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                hdr_ui.spacing_mut().item_spacing.x = 0.0;
+                sort_header(&mut hdr_ui, if ja { "プロセス名" } else { "PROCESS" }, col_name_w, 30.0, false, SortCol::Name, &mut self.sort_col, &mut self.sort_desc, p);
+                sort_header(&mut hdr_ui, "PID", col_pid_w, 30.0, true, SortCol::Pid, &mut self.sort_col, &mut self.sort_desc, p);
+                sort_header(&mut hdr_ui, "CPU", col_cpu_w, 30.0, true, SortCol::Cpu, &mut self.sort_col, &mut self.sort_desc, p);
+                sort_header(&mut hdr_ui, if ja { "メモリ" } else { "MEMORY" }, col_mem_w, 30.0, true, SortCol::Memory, &mut self.sort_col, &mut self.sort_desc, p);
+                sort_header(&mut hdr_ui, if ja { "ディスク" } else { "DISK" }, col_disk_w, 30.0, true, SortCol::Disk, &mut self.sort_col, &mut self.sort_desc, p);
 
-                    painter.line_segment(
-                        [rect.left_bottom(), rect.right_bottom()],
-                        Stroke::new(0.7_f32, with_alpha(p.hairline, 110)),
-                    );
+                // Virtualized Table Rows with Zebra Striping + Column Hairlines + Warm Heat Shading
+                let row_h = 28.0_f32;
+                let total_ram_mb = (snap.ram_total_gb * 1024.0).max(1024.0);
+                let vdiv_col = with_alpha(p.hairline, 110);
 
-                    if resp.clicked() {
-                        if row.is_group_header {
-                            if !self.expanded_groups.remove(&row.name) {
-                                self.expanded_groups.insert(row.name.clone());
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_h, rows.len(), |ui, row_range| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for idx in row_range {
+                            let row = &rows[idx];
+                            let selected = self.selected_pid == Some(row.pid) && !row.is_group_header;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::click());
+                            if resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
-                        }
-                        self.selected_pid = Some(row.pid);
-                        self.armed_kill_pid = None;
-                    }
+                            let painter = ui.painter_at(rect);
 
-                    // Right-Click Pro Context Menu!
-                    let r_pid = row.pid;
-                    let r_name = row.name.clone();
-                    let r_susp = row.is_suspended;
-                    let r_pin = row.is_pinned;
-                    resp.context_menu(|ui| {
-                        ui.set_min_width(170.0);
-                        if ui.button(if r_susp { "Resume process" } else { "Suspend process" }).clicked() {
-                            pending_ctx = Some(CtxAction::ToggleSuspend(r_pid, r_name.clone(), r_susp));
-                            ui.close_menu();
-                        }
-                        if ui.button(if r_pin { "Unpin process" } else { "Pin process to top" }).clicked() {
-                            pending_ctx = Some(CtxAction::TogglePin(r_name.clone()));
-                            ui.close_menu();
-                        }
-                        ui.menu_button("Set priority", |ui| {
-                            for &pr in ProcessPriority::all() {
-                                if ui.button(pr.label()).clicked() {
-                                    pending_ctx = Some(CtxAction::SetPrio(r_pid, pr));
-                                    ui.close_menu();
+                            let x_name = rect.min.x;
+                            let x_pid = x_name + col_name_w;
+                            let x_cpu = x_pid + col_pid_w;
+                            let x_mem = x_cpu + col_cpu_w;
+                            let x_disk = x_mem + col_mem_w;
+
+                            // Base row fill (zebra stripe / hover / neutral selected)
+                            if selected {
+                                painter.rect_filled(rect, Rounding::ZERO, p.selected_row);
+                                if p.is_fluent {
+                                    painter.rect_filled(
+                                        Rect::from_min_size(Pos2::new(rect.min.x, rect.min.y + 4.0), Vec2::new(3.0, rect.height() - 8.0)),
+                                        Rounding::same(1.5),
+                                        p.accent,
+                                    );
+                                }
+                            } else if resp.hovered() {
+                                painter.rect_filled(rect, Rounding::ZERO, p.hover);
+                            } else if idx % 2 == 1 {
+                                painter.rect_filled(rect, Rounding::ZERO, p.row_alt);
+                            }
+
+                            // Subtle Warm Amber (Win11) / Monochrome (Noir/Paper) Heat Cells
+                            if !selected {
+                                let cpu_tint = heat_tint((row.cpu_pct / 45.0).min(1.0), p);
+                                if cpu_tint != Color32::TRANSPARENT {
+                                    painter.rect_filled(
+                                        Rect::from_min_max(Pos2::new(x_cpu + 1.0, rect.min.y), Pos2::new(x_mem, rect.max.y - 1.0)),
+                                        Rounding::ZERO,
+                                        cpu_tint,
+                                    );
+                                }
+                                let mem_tint = heat_tint(((row.memory_mb / total_ram_mb) * 5.5).min(1.0) as f32, p);
+                                if mem_tint != Color32::TRANSPARENT {
+                                    painter.rect_filled(
+                                        Rect::from_min_max(Pos2::new(x_mem + 1.0, rect.min.y), Pos2::new(x_disk, rect.max.y - 1.0)),
+                                        Rounding::ZERO,
+                                        mem_tint,
+                                    );
                                 }
                             }
-                        });
-                        ui.separator();
-                        if ui.button("Open file location").clicked() {
-                            pending_ctx = Some(CtxAction::OpenFolder(r_pid));
-                            ui.close_menu();
-                        }
-                        if ui.button("Copy PID").clicked() {
-                            pending_ctx = Some(CtxAction::CopyPid(r_pid));
-                            ui.close_menu();
-                        }
-                        if ui.button("Copy executable path").clicked() {
-                            pending_ctx = Some(CtxAction::CopyPath(r_pid));
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button("End task").clicked() {
-                            pending_ctx = Some(CtxAction::End(r_pid, r_name.clone()));
-                            ui.close_menu();
-                        }
-                        if ui.button("Kill process tree").clicked() {
-                            pending_ctx = Some(CtxAction::KillTree(r_pid, r_name.clone()));
-                            ui.close_menu();
+
+                            // Subtle vertical column dividers inside every table row
+                            for &vx in &[x_pid, x_cpu, x_mem, x_disk] {
+                                painter.line_segment(
+                                    [Pos2::new(vx, rect.min.y), Pos2::new(vx, rect.max.y)],
+                                    Stroke::new(0.8_f32, vdiv_col),
+                                );
+                            }
+
+                            let fg_main = if selected && !p.is_fluent { p.accent_fg } else { p.ink };
+                            let fg_sub = if selected && !p.is_fluent {
+                                with_alpha(p.accent_fg, 195)
+                            } else {
+                                p.ink_mid
+                            };
+                            let fg_dim = if selected && !p.is_fluent {
+                                with_alpha(p.accent_fg, 155)
+                            } else {
+                                p.ink_dim
+                            };
+
+                            let mut disp_name = format!("{}{}", row.prefix, row.name);
+                            if row.group_count > 1 {
+                                disp_name.push_str(&format!(" ({})", row.group_count));
+                            }
+                            if row.is_suspended {
+                                disp_name.push_str(if ja { " [停止中]" } else { " [PAUSED]" });
+                            } else if row.is_pinned {
+                                disp_name.push_str(" ●");
+                            }
+                            let name_clip = Rect::from_min_max(
+                                Pos2::new(x_name + 10.0, rect.min.y),
+                                Pos2::new(x_pid - 6.0, rect.max.y),
+                            );
+                            let cy = rect.center().y;
+                            painter.with_clip_rect(name_clip).text(
+                                Pos2::new(x_name + 10.0, cy),
+                                Align2::LEFT_CENTER,
+                                disp_name,
+                                FontId::proportional(11.5),
+                                fg_main,
+                            );
+
+                            painter.text(
+                                Pos2::new(x_cpu - 8.0, cy),
+                                Align2::RIGHT_CENTER,
+                                if row.is_group_header { "—".into() } else { row.pid.to_string() },
+                                FontId::monospace(10.0),
+                                fg_dim,
+                            );
+                            painter.text(
+                                Pos2::new(x_mem - 8.0, cy),
+                                Align2::RIGHT_CENTER,
+                                format!("{:.1}%", row.cpu_pct),
+                                FontId::monospace(10.5),
+                                if row.cpu_pct >= 12.0 { fg_main } else { fg_sub },
+                            );
+                            painter.text(
+                                Pos2::new(x_disk - 8.0, cy),
+                                Align2::RIGHT_CENTER,
+                                format!("{:.1} MB", row.memory_mb),
+                                FontId::monospace(10.5),
+                                if row.memory_mb >= 400.0 { fg_main } else { fg_sub },
+                            );
+                            painter.text(
+                                Pos2::new(rect.max.x - 8.0, cy),
+                                Align2::RIGHT_CENTER,
+                                format_rate_kbs(row.disk_kbs),
+                                FontId::monospace(10.0),
+                                fg_dim,
+                            );
+
+                            painter.line_segment(
+                                [rect.left_bottom(), rect.right_bottom()],
+                                Stroke::new(0.8_f32, with_alpha(p.hairline, 120)),
+                            );
+
+                            if resp.clicked() {
+                                if row.is_group_header {
+                                    if !self.expanded_groups.remove(&row.name) {
+                                        self.expanded_groups.insert(row.name.clone());
+                                    }
+                                }
+                                self.selected_pid = Some(row.pid);
+                                self.armed_kill_pid = None;
+                            }
+
+                            let r_pid = row.pid;
+                            let r_name = row.name.clone();
+                            let r_susp = row.is_suspended;
+                            let r_pin = row.is_pinned;
+                            resp.context_menu(|ui| {
+                                ui.set_min_width(185.0);
+                                if ui.button(if r_susp {
+                                    if ja { "プロセスを再開" } else { "Resume process" }
+                                } else if ja {
+                                    "プロセスを一時停止"
+                                } else {
+                                    "Suspend process"
+                                }).clicked() {
+                                    pending_ctx = Some(CtxAction::ToggleSuspend(r_pid, r_name.clone(), r_susp));
+                                    ui.close_menu();
+                                }
+                                if ui.button(if ja { "メモリを整理 (Trim)" } else { "Trim working set" }).clicked() {
+                                    pending_ctx = Some(CtxAction::TrimMem(r_pid, r_name.clone()));
+                                    ui.close_menu();
+                                }
+                                if ui.button(if r_pin {
+                                    if ja { "ピン留めを解除" } else { "Unpin process" }
+                                } else if ja {
+                                    "先頭にピン留め"
+                                } else {
+                                    "Pin process to top"
+                                }).clicked() {
+                                    pending_ctx = Some(CtxAction::TogglePin(r_name.clone()));
+                                    ui.close_menu();
+                                }
+                                ui.menu_button(if ja { "優先度の設定" } else { "Set priority" }, |ui| {
+                                    for &pr in ProcessPriority::all() {
+                                        if ui.button(pr.label(ja)).clicked() {
+                                            pending_ctx = Some(CtxAction::SetPrio(r_pid, pr));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                                ui.separator();
+                                if ui.button(if ja { "ファイルの場所を開く" } else { "Open file location" }).clicked() {
+                                    pending_ctx = Some(CtxAction::OpenFolder(r_pid));
+                                    ui.close_menu();
+                                }
+                                if ui.button(if ja { "PID をコピー" } else { "Copy PID" }).clicked() {
+                                    pending_ctx = Some(CtxAction::CopyPid(r_pid));
+                                    ui.close_menu();
+                                }
+                                if ui.button(if ja { "実行パスをコピー" } else { "Copy executable path" }).clicked() {
+                                    pending_ctx = Some(CtxAction::CopyPath(r_pid));
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button(if ja { "タスクの終了" } else { "End task" }).clicked() {
+                                    pending_ctx = Some(CtxAction::End(r_pid, r_name.clone()));
+                                    ui.close_menu();
+                                }
+                                if ui.button(if ja { "プロセスツリーを終了" } else { "Kill process tree" }).clicked() {
+                                    pending_ctx = Some(CtxAction::KillTree(r_pid, r_name.clone()));
+                                    ui.close_menu();
+                                }
+                            });
                         }
                     });
-                }
             });
 
-        // Execute any deferred context-menu action cleanly
         if let Some(act) = pending_ctx {
             match act {
                 CtxAction::End(pid, nm) => self.execute_end_task(pid, &nm),
                 CtxAction::KillTree(pid, nm) => self.execute_kill_tree(pid, &nm, &snap.processes),
                 CtxAction::ToggleSuspend(pid, nm, s) => self.toggle_suspend(pid, &nm, s),
                 CtxAction::TogglePin(nm) => self.toggle_pin(&nm),
+                CtxAction::TrimMem(pid, nm) => match trim_process_working_set(pid) {
+                    Ok(_) => {
+                        self.trigger_manual_refresh();
+                        self.notify(if ja { format!("メモリ整理完了 · {}", nm) } else { format!("TRIMMED · {}", nm) });
+                    }
+                    Err(e) => self.notify(e),
+                },
                 CtxAction::OpenFolder(pid) => {
                     if let Some(pr) = snap.processes.iter().find(|x| x.pid == pid) {
                         if let Err(e) = open_file_location(&pr.exe_path) {
@@ -1489,18 +1644,18 @@ impl TaskscopeApp {
                 }
                 CtxAction::CopyPid(pid) => {
                     ctx.copy_text(pid.to_string());
-                    self.notify(format!("COPIED PID {}", pid));
+                    self.notify(format!("PID {} をコピーしました", pid));
                 }
                 CtxAction::CopyPath(pid) => {
                     if let Some(pr) = snap.processes.iter().find(|x| x.pid == pid) {
                         ctx.copy_text(pr.exe_path.clone());
-                        self.notify("COPIED PATH");
+                        self.notify(if ja { "実行パスをコピーしました" } else { "COPIED PATH" });
                     }
                 }
                 CtxAction::SetPrio(pid, pr) => match set_process_priority(pid, pr) {
                     Ok(_) => {
                         self.invalidate_extra_cache();
-                        self.notify(format!("PRIORITY  ·  PID {} → {}", pid, pr.label()));
+                        self.notify(format!("優先度変更 · PID {} → {}", pid, pr.label(ja)));
                     }
                     Err(e) => self.notify(e),
                 },
@@ -1515,12 +1670,13 @@ impl TaskscopeApp {
         snap: &MonitorSnapshot,
         p: &Palette,
     ) {
+        let ja = self.ja();
         let Some(pid) = self.selected_pid else {
-            ui.label(RichText::new("Select a process to inspect").size(12.0).color(p.ink_dim));
+            ui.label(RichText::new(if ja { "プロセスを選択してください" } else { "Select a process to inspect" }).size(12.0).color(p.ink_dim));
             return;
         };
         let Some(proc_) = snap.processes.iter().find(|pr| pr.pid == pid).cloned() else {
-            ui.label(RichText::new(format!("PID {} exited", pid)).monospace().size(11.0).color(p.ink_dim));
+            ui.label(RichText::new(format!("PID {} は終了しました", pid)).size(11.5).color(p.ink_dim));
             return;
         };
 
@@ -1533,32 +1689,45 @@ impl TaskscopeApp {
             .unwrap_or(false);
         let extra = self.get_cached_extra(pid);
 
-        // Header + Control Card
+        // Header + Control Actions
         adaptive_section_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let arch = match extra.is_wow64_x86 {
-                        Some(true) => "x86",
-                        Some(false) => "x64",
+                        Some(true) => "32-bit (x86)",
+                        Some(false) => "64-bit (x64)",
                         None => "—",
                     };
+                    let state_disp = if is_suspended {
+                        if ja { "一時停止中" } else { "SUSPENDED" }
+                    } else if ja {
+                        "実行中"
+                    } else {
+                        &proc_.status
+                    };
                     ui.label(
-                        RichText::new(format!(
-                            "PID {}  ·  {}  ·  {}",
-                            proc_.pid,
-                            arch,
-                            if is_suspended { "SUSPENDED" } else { &proc_.status }
-                        ))
-                        .monospace()
-                        .size(9.5)
-                        .color(p.ink_dim),
+                        RichText::new(format!("PID {}  ·  {}  ·  {}", proc_.pid, arch, state_disp))
+                            .monospace()
+                            .size(9.5)
+                            .color(p.ink_dim),
                     );
                     ui.label(RichText::new(&proc_.name).size(18.5).strong().color(p.ink));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if action_btn(ui, if is_pinned { "PINNED ●" } else { "+ PIN" }, is_pinned, p) {
+                    if toggle_btn(
+                        ui,
+                        if is_pinned {
+                            if ja { "ピン留め中 ●" } else { "PINNED ●" }
+                        } else if ja {
+                            "+ ピン留め"
+                        } else {
+                            "+ PIN"
+                        },
+                        is_pinned,
+                        p,
+                    ) {
                         self.toggle_pin(&proc_.name);
                     }
                 });
@@ -1567,17 +1736,47 @@ impl TaskscopeApp {
             ui.add_space(10.0);
 
             ui.horizontal_wrapped(|ui| {
-                let susp_lbl = if is_suspended { "RESUME" } else { "SUSPEND" };
-                if action_btn(ui, susp_lbl, is_suspended, p) {
+                if toggle_btn(
+                    ui,
+                    if is_suspended {
+                        if ja { "再開" } else { "RESUME" }
+                    } else if ja {
+                        "一時停止"
+                    } else {
+                        "SUSPEND"
+                    },
+                    is_suspended,
+                    p,
+                ) {
                     self.toggle_suspend(pid, &proc_.name, is_suspended);
                 }
-                if action_btn(ui, "FOLDER", false, p) {
+                if action_btn(ui, if ja { "メモリ整理" } else { "TRIM RAM" }, false, p) {
+                    match trim_process_working_set(pid) {
+                        Ok(_) => {
+                            self.trigger_manual_refresh();
+                            self.notify(if ja { "メモリを整理しました" } else { "WORKING SET TRIMMED" });
+                        }
+                        Err(e) => self.notify(e),
+                    }
+                }
+                if action_btn(ui, if ja { "フォルダ" } else { "FOLDER" }, false, p) {
                     if let Err(e) = open_file_location(&proc_.exe_path) {
                         self.notify(e);
                     }
                 }
                 let armed_single = self.armed_kill_pid.map(|(ap, tr, _)| ap == pid && !tr).unwrap_or(false);
-                if danger_btn(ui, if armed_single { "CONFIRM END" } else { "END TASK" }, armed_single, p) {
+                if danger_btn(
+                    ui,
+                    if armed_single {
+                        if ja { "確認: 終了" } else { "CONFIRM END" }
+                    } else if ja {
+                        "タスク終了"
+                    } else {
+                        "END TASK"
+                    },
+                    armed_single,
+                    p,
+                ) {
                     if !self.store.settings.confirm_before_kill || armed_single {
                         self.armed_kill_pid = None;
                         self.execute_end_task(pid, &proc_.name);
@@ -1586,7 +1785,18 @@ impl TaskscopeApp {
                     }
                 }
                 let armed_tree = self.armed_kill_pid.map(|(ap, tr, _)| ap == pid && tr).unwrap_or(false);
-                if danger_btn(ui, if armed_tree { "CONFIRM TREE" } else { "KILL TREE" }, armed_tree, p) {
+                if danger_btn(
+                    ui,
+                    if armed_tree {
+                        if ja { "確認: ツリー終了" } else { "CONFIRM TREE" }
+                    } else if ja {
+                        "ツリー終了"
+                    } else {
+                        "KILL TREE"
+                    },
+                    armed_tree,
+                    p,
+                ) {
                     if !self.store.settings.confirm_before_kill || armed_tree {
                         self.armed_kill_pid = None;
                         self.execute_kill_tree(pid, &proc_.name, &snap.processes);
@@ -1597,9 +1807,9 @@ impl TaskscopeApp {
             });
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
-        // Per-Process Live Sparklines
+        // Live Per-Process Sparklines
         let (cpu_vals, mem_vals): (Vec<f32>, Vec<f32>) = {
             let st = self.shared.lock().unwrap();
             if let Some(dq) = st.proc_history.get(&pid) {
@@ -1615,23 +1825,29 @@ impl TaskscopeApp {
 
         adaptive_section_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            draw_mini_sparkline(ui, "CPU", &format!("{:.1}%", proc_.cpu_pct), &cpu_vals, 100.0, p);
+            draw_mini_sparkline(ui, if ja { "CPU 推移" } else { "CPU" }, &format!("{:.1}%", proc_.cpu_pct), &cpu_vals, 100.0, p);
             ui.add_space(8.0);
-            draw_mini_sparkline(ui, "MEMORY", &format!("{:.1} MB", proc_.memory_mb), &mem_vals, max_mem_v * 1.15, p);
+            draw_mini_sparkline(ui, if ja { "メモリ推移" } else { "MEMORY" }, &format!("{:.1} MB", proc_.memory_mb), &mem_vals, max_mem_v * 1.15, p);
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
-        // Priority & CPU Affinity Controls
+        // Priority & CPU Core Affinity
         adaptive_section_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                section_heading(ui, "01 / PRIORITY & AFFINITY", "Priority & CPU affinity", p);
+                section_heading(ui, "01 / PRIORITY & AFFINITY", if ja { "優先度・CPUコア割当" } else { "Priority & CPU affinity" }, p);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if extra.affinity_mask.is_some()
                         && typo_switch(
                             ui,
-                            if self.show_affinity_panel { "CORES ▾" } else { "CORES ▸" },
+                            if self.show_affinity_panel {
+                                if ja { "コア割当 ▾" } else { "CORES ▾" }
+                            } else if ja {
+                                "コア割当 ▸"
+                            } else {
+                                "CORES ▸"
+                            },
                             self.show_affinity_panel,
                             p,
                         )
@@ -1644,11 +1860,11 @@ impl TaskscopeApp {
             ui.horizontal_wrapped(|ui| {
                 for &prio in ProcessPriority::all() {
                     let active = extra.priority == Some(prio);
-                    if action_btn(ui, prio.label(), active, p) && !active {
+                    if toggle_btn(ui, prio.label(ja), active, p) && !active {
                         match set_process_priority(pid, prio) {
                             Ok(_) => {
                                 self.invalidate_extra_cache();
-                                self.notify(format!("PRIORITY  ·  PID {} → {}", pid, prio.label()));
+                                self.notify(format!("優先度変更 · PID {} → {}", pid, prio.label(ja)));
                             }
                             Err(e) => self.notify(e),
                         }
@@ -1669,12 +1885,16 @@ impl TaskscopeApp {
                                 continue;
                             }
                             let enabled = (pmask & bit) != 0;
-                            if action_btn(ui, &format!("C{:02}", c), enabled, p) {
+                            if toggle_btn(ui, &format!("C{:02}", c), enabled, p) {
                                 let new_mask = if enabled { pmask & !bit } else { pmask | bit };
                                 match set_process_affinity(pid, new_mask) {
                                     Ok(_) => {
                                         self.invalidate_extra_cache();
-                                        self.notify(format!("AFFINITY UPDATED (PID {})", pid));
+                                        self.notify(if ja {
+                                            format!("CPU割当を更新しました (PID {})", pid)
+                                        } else {
+                                            format!("AFFINITY UPDATED (PID {})", pid)
+                                        });
                                     }
                                     Err(e) => self.notify(e),
                                 }
@@ -1685,12 +1905,12 @@ impl TaskscopeApp {
             }
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
         // Detailed Spec Sheet
         adaptive_section_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_heading(ui, "02 / DETAILS", "Process details", p);
+            section_heading(ui, "02 / DETAILS", if ja { "プロセス詳細" } else { "Process details" }, p);
             ui.add_space(6.0);
             rule(ui, p);
 
@@ -1710,43 +1930,96 @@ impl TaskscopeApp {
 
             if catalog_row(ui, "PID", &proc_.pid.to_string(), true, p) {
                 ctx.copy_text(proc_.pid.to_string());
-                self.notify("COPIED PID");
+                self.notify("PID をコピーしました");
             }
-            catalog_row(ui, "PARENT", &ppid_str, false, p);
+            catalog_row(ui, if ja { "親プロセス" } else { "PARENT" }, &ppid_str, false, p);
             if let Some(hc) = extra.handle_count {
-                catalog_row(ui, "HANDLES", &hc.to_string(), false, p);
+                catalog_row(ui, if ja { "ハンドル数" } else { "HANDLES" }, &hc.to_string(), false, p);
             }
             catalog_row(
                 ui,
-                "MEMORY",
-                &format!("{:.1} MB  (VIRT {:.0} MB)", proc_.memory_mb, proc_.virtual_mb),
+                if ja { "メモリ" } else { "MEMORY" },
+                &format!("{:.1} MB  (仮想 {:.0} MB)", proc_.memory_mb, proc_.virtual_mb),
                 false,
                 p,
             );
             catalog_row(
                 ui,
-                "DISK IO",
+                if ja { "ディスク I/O" } else { "DISK IO" },
                 &format!(
-                    "R {}  ·  W {}",
+                    "読 {}  ·  書 {}",
                     format_rate_kbs(proc_.disk_read_kbs),
                     format_rate_kbs(proc_.disk_write_kbs)
                 ),
                 false,
                 p,
             );
-            catalog_row(ui, "RUN TIME", &format_duration(proc_.run_secs), false, p);
+            catalog_row(ui, if ja { "稼働時間" } else { "RUN TIME" }, &format_duration(proc_.run_secs), false, p);
 
             let exe_disp = mask_path(&proc_.exe_path, masked);
-            if catalog_row(ui, "EXECUTABLE", &exe_disp, true, p) {
+            if catalog_row(ui, if ja { "実行ファイル" } else { "EXECUTABLE" }, &exe_disp, true, p) {
                 ctx.copy_text(proc_.exe_path.clone());
-                self.notify("COPIED PATH");
+                self.notify(if ja { "実行パスをコピーしました" } else { "COPIED PATH" });
             }
             let cmd_disp = mask_path(&proc_.cmdline, masked);
-            if catalog_row(ui, "COMMAND", &cmd_disp, true, p) {
+            if catalog_row(ui, if ja { "コマンド" } else { "COMMAND" }, &cmd_disp, true, p) {
                 ctx.copy_text(proc_.cmdline.clone());
-                self.notify("COPIED CMDLINE");
+                self.notify(if ja { "コマンドをコピーしました" } else { "COPIED CMD" });
             }
         });
+
+        // Live Child Processes & Active Sockets owned by THIS PID!
+        let children: Vec<(u32, String, f64)> = snap
+            .processes
+            .iter()
+            .filter(|x| x.ppid == Some(pid) && x.pid != pid)
+            .take(8)
+            .map(|x| (x.pid, x.name.clone(), x.memory_mb))
+            .collect();
+        let pid_sockets: Vec<_> = snap.sockets.iter().filter(|s| s.pid == pid).take(8).collect();
+
+        if !children.is_empty() || !pid_sockets.is_empty() {
+            ui.add_space(10.0);
+            adaptive_section_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if !children.is_empty() {
+                    section_heading(
+                        ui,
+                        "03 / CHILDREN",
+                        &if ja { format!("子プロセス ({})", children.len()) } else { format!("Child processes ({})", children.len()) },
+                        p,
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for (cpid, cname, cmem) in &children {
+                            if action_btn(ui, &format!("{} ({}) · {:.0}MB", cname, cpid, cmem), false, p) {
+                                self.selected_pid = Some(*cpid);
+                                self.armed_kill_pid = None;
+                            }
+                        }
+                    });
+                }
+                if !pid_sockets.is_empty() {
+                    if !children.is_empty() {
+                        ui.add_space(10.0);
+                    }
+                    section_heading(
+                        ui,
+                        "SOCKETS",
+                        &if ja { format!("使用中の通信ソケット ({})", pid_sockets.len()) } else { format!("Active sockets ({})", pid_sockets.len()) },
+                        p,
+                    );
+                    ui.add_space(6.0);
+                    rule(ui, p);
+                    for s in pid_sockets {
+                        if catalog_row(ui, &format!("{} {}", s.proto, s.state), &format!("{} → {}", s.local, s.remote), true, p) {
+                            ctx.copy_text(s.local.clone());
+                            self.notify(if ja { "エンドポイントをコピーしました" } else { "COPIED ENDPOINT" });
+                        }
+                    }
+                }
+            });
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1760,13 +2033,13 @@ impl TaskscopeApp {
         core_history: &[std::collections::VecDeque<f32>],
         p: &Palette,
     ) {
+        let ja = self.ja();
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(
-                    RichText::new(format!("{}  ·  {} CORES", snap.os_name, snap.logical_cores))
-                        .monospace()
-                        .size(9.5)
+                    RichText::new(format!("{}  ·  {} コア", snap.os_name, snap.logical_cores))
+                        .size(10.5)
                         .color(p.ink_dim),
                 );
                 ui.label(RichText::new(&snap.host_name).size(20.0).strong().color(p.ink));
@@ -1791,6 +2064,7 @@ impl TaskscopeApp {
             history,
             core_history,
             mode,
+            ja,
             Vec2::new(ui.available_width(), plate_h),
             p,
         );
@@ -1798,13 +2072,13 @@ impl TaskscopeApp {
         if let Some(pid) = inter.clicked_pid {
             self.selected_pid = Some(pid);
             self.tab = ActiveTab::Processes;
-            self.notify(format!("INSPECTING PID {}", pid));
+            self.notify(format!("PID {} を表示しています", pid));
         }
 
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             for &m in PerfVizMode::all() {
-                if typo_switch(ui, m.label(), mode == m, p) && mode != m {
+                if typo_switch(ui, m.label(ja), mode == m, p) && mode != m {
                     self.store.settings.perf_mode = m;
                     self.store.save();
                 }
@@ -1814,28 +2088,29 @@ impl TaskscopeApp {
     }
 
     fn render_performance_inspector(&self, ui: &mut egui::Ui, snap: &MonitorSnapshot, p: &Palette) {
+        let ja = self.ja();
         adaptive_section_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_heading(ui, "01 / HARDWARE", "Hardware telemetry", p);
+            section_heading(ui, "01 / HARDWARE", if ja { "ハードウェア情報" } else { "Hardware telemetry" }, p);
             ui.add_space(6.0);
             rule(ui, p);
 
-            catalog_row(ui, "PROCESSOR", &snap.cpu_brand, false, p);
+            catalog_row(ui, if ja { "プロセッサ" } else { "PROCESSOR" }, &snap.cpu_brand, false, p);
             catalog_row(
                 ui,
-                "CORES / CLK",
-                &format!("{}P / {}L  ·  {} MHz", snap.physical_cores, snap.logical_cores, snap.cpu_freq_mhz),
+                if ja { "コア / 周波数" } else { "CORES / CLK" },
+                &format!("{}物理 / {}論理  ·  {} MHz", snap.physical_cores, snap.logical_cores, snap.cpu_freq_mhz),
                 false,
                 p,
             );
-            catalog_row(ui, "CPU LOAD", &format!("{:.1}%", snap.cpu_total_pct), false, p);
-            catalog_row(ui, "MEMORY", &format!("{:.2} / {:.2} GB", snap.ram_used_gb, snap.ram_total_gb), false, p);
-            catalog_row(ui, "SWAP", &format!("{:.2} / {:.2} GB", snap.swap_used_gb, snap.swap_total_gb), false, p);
+            catalog_row(ui, if ja { "CPU 使用率" } else { "CPU LOAD" }, &format!("{:.1}%", snap.cpu_total_pct), false, p);
+            catalog_row(ui, if ja { "物理メモリ" } else { "MEMORY" }, &format!("{:.2} / {:.2} GB", snap.ram_used_gb, snap.ram_total_gb), false, p);
+            catalog_row(ui, if ja { "スワップ" } else { "SWAP" }, &format!("{:.2} / {:.2} GB", snap.swap_used_gb, snap.swap_total_gb), false, p);
             catalog_row(ui, "GPU", &snap.gpu.name, false, p);
             if snap.gpu.live_telemetry {
                 catalog_row(
                     ui,
-                    "GPU LOAD",
+                    if ja { "GPU 使用率" } else { "GPU LOAD" },
                     &format!(
                         "{:.0}%  ·  VRAM {:.0}/{:.0} MB",
                         snap.gpu.util_pct, snap.gpu.vram_used_mb, snap.gpu.vram_total_mb
@@ -1844,15 +2119,15 @@ impl TaskscopeApp {
                     p,
                 );
             }
-            catalog_row(ui, "PROCESSES", &snap.processes.len().to_string(), false, p);
-            catalog_row(ui, "UPTIME", &format_duration(snap.uptime_secs), false, p);
+            catalog_row(ui, if ja { "プロセス数" } else { "PROCESSES" }, &snap.processes.len().to_string(), false, p);
+            catalog_row(ui, if ja { "稼働時間" } else { "UPTIME" }, &format_duration(snap.uptime_secs), false, p);
         });
 
         ui.add_space(12.0);
 
         adaptive_section_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_heading(ui, "02 / ADAPTERS", "Network adapters", p);
+            section_heading(ui, "02 / ADAPTERS", if ja { "ネットワーク アダプタ" } else { "Network adapters" }, p);
             ui.add_space(6.0);
             rule(ui, p);
             for n in snap.networks.iter().take(6) {
@@ -1860,7 +2135,7 @@ impl TaskscopeApp {
                     ui,
                     &truncate_str(&n.name, 14),
                     &format!(
-                        "↓ {}  ↑ {}  (Σ {:.0}/{:.0} MB)",
+                        "↓ {}  ↑ {}  (累計 {:.0}/{:.0} MB)",
                         format_rate_kbs(n.rx_kbs),
                         format_rate_kbs(n.tx_kbs),
                         n.total_rx_mb,
@@ -1874,7 +2149,7 @@ impl TaskscopeApp {
     }
 
     // -----------------------------------------------------------------------
-    // TAB 3: NETWORK (Proportional Clipped Columns + State Filters)
+    // TAB 3: NETWORK (True Bordered DataGrid Table)
     // -----------------------------------------------------------------------
     fn render_network_left(
         &mut self,
@@ -1883,20 +2158,21 @@ impl TaskscopeApp {
         snap: &MonitorSnapshot,
         p: &Palette,
     ) {
+        let ja = self.ja();
         ui.horizontal(|ui| {
             ui.add(
                 TextEdit::singleline(&mut self.net_query)
-                    .font(FontId::monospace(11.0))
+                    .font(FontId::proportional(11.5))
                     .desired_width((ui.available_width() - 220.0).max(140.0))
-                    .hint_text("Filter port, address, process..."),
+                    .hint_text(if ja { "ポート・アドレス・プロセス名で絞り込み..." } else { "Filter port, address, process..." }),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                for (lbl, nf) in [
-                    ("ESTAB", NetStateFilter::Established),
-                    ("LISTEN", NetStateFilter::Listening),
-                    ("ALL", NetStateFilter::All),
+                for (lja, len, nf) in [
+                    ("接続中", "ESTAB", NetStateFilter::Established),
+                    ("待機中", "LISTEN", NetStateFilter::Listening),
+                    ("すべて", "ALL", NetStateFilter::All),
                 ] {
-                    if typo_switch(ui, lbl, self.net_filter == nf, p) {
+                    if typo_switch(ui, if ja { lja } else { len }, self.net_filter == nf, p) {
                         self.net_filter = nf;
                     }
                 }
@@ -1904,24 +2180,6 @@ impl TaskscopeApp {
         });
 
         ui.add_space(8.0);
-        rule(ui, p);
-
-        let w = ui.available_width();
-        let c_proto = 44.0_f32;
-        let c_state = 88.0_f32;
-        let c_proc = (w * 0.22).clamp(100.0, 165.0);
-        let c_addr = ((w - c_proto - c_state - c_proc) * 0.5).max(90.0);
-
-        // Column header row
-        let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
-        let hp = ui.painter_at(hrect);
-        let hcy = hrect.center().y;
-        hp.text(Pos2::new(hrect.min.x + 6.0, hcy), Align2::LEFT_CENTER, "PROTO", FontId::monospace(9.0), p.ink_dim);
-        hp.text(Pos2::new(hrect.min.x + c_proto, hcy), Align2::LEFT_CENTER, "LOCAL", FontId::monospace(9.0), p.ink_dim);
-        hp.text(Pos2::new(hrect.min.x + c_proto + c_addr, hcy), Align2::LEFT_CENTER, "REMOTE", FontId::monospace(9.0), p.ink_dim);
-        hp.text(Pos2::new(hrect.min.x + c_proto + c_addr * 2.0, hcy), Align2::LEFT_CENTER, "STATE", FontId::monospace(9.0), p.ink_dim);
-        hp.text(Pos2::new(hrect.max.x - 6.0, hcy), Align2::RIGHT_CENTER, "PROCESS", FontId::monospace(9.0), p.ink_dim);
-        rule(ui, p);
 
         let q = self.net_query.trim().to_lowercase();
         let filtered: Vec<_> = snap
@@ -1944,74 +2202,108 @@ impl TaskscopeApp {
             })
             .collect();
 
-        let row_h = 26.0_f32;
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, filtered.len(), |ui, range| {
-                for idx in range {
-                    let s = filtered[idx];
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
-                    if resp.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                        ui.painter().rect_filled(rect, Rounding::same(p.radius), p.hover);
-                    }
-                    let pt = ui.painter_at(rect);
-                    let cy = rect.center().y;
-                    let x0 = rect.min.x;
-                    let x1 = x0 + c_proto;
-                    let x2 = x1 + c_addr;
-                    let x3 = x2 + c_addr;
-                    let x4 = x3 + c_state;
+        egui::Frame::none()
+            .fill(p.card)
+            .stroke(Stroke::new(1.0_f32, p.hairline))
+            .rounding(Rounding::same(p.card_radius))
+            .inner_margin(egui::Margin::same(1.0))
+            .show(ui, |ui| {
+                let w = ui.available_width();
+                let c_proto = 50.0_f32;
+                let c_state = 92.0_f32;
+                let c_proc = (w * 0.22).clamp(100.0, 165.0);
+                let c_addr = ((w - c_proto - c_state - c_proc) * 0.5).max(90.0);
 
-                    pt.text(Pos2::new(x0 + 6.0, cy), Align2::LEFT_CENTER, &s.proto, FontId::monospace(9.5), p.ink_dim);
-                    pt.with_clip_rect(Rect::from_min_max(Pos2::new(x1, rect.min.y), Pos2::new(x2 - 6.0, rect.max.y)))
-                        .text(Pos2::new(x1, cy), Align2::LEFT_CENTER, &s.local, FontId::monospace(10.0), p.ink);
-                    pt.with_clip_rect(Rect::from_min_max(Pos2::new(x2, rect.min.y), Pos2::new(x3 - 6.0, rect.max.y)))
-                        .text(Pos2::new(x2, cy), Align2::LEFT_CENTER, &s.remote, FontId::monospace(10.0), p.ink_mid);
-                    pt.text(Pos2::new(x3, cy), Align2::LEFT_CENTER, &s.state, FontId::monospace(9.0), p.ink_dim);
-                    pt.with_clip_rect(Rect::from_min_max(Pos2::new(x4, rect.min.y), Pos2::new(rect.max.x - 6.0, rect.max.y)))
-                        .text(Pos2::new(rect.max.x - 6.0, cy), Align2::RIGHT_CENTER, &s.proc_name, FontId::proportional(11.0), p.ink);
-                    pt.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(0.7_f32, with_alpha(p.hairline, 110)));
+                let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
+                let hp = ui.painter_at(hrect);
+                hp.rect_filled(hrect, Rounding::ZERO, p.table_header);
+                hp.line_segment([hrect.left_bottom(), hrect.right_bottom()], Stroke::new(1.0_f32, p.rule_strong));
+                let hcy = hrect.center().y;
+                let hf = if ja { FontId::proportional(10.5) } else { FontId::monospace(9.5) };
+                hp.text(Pos2::new(hrect.min.x + 8.0, hcy), Align2::LEFT_CENTER, if ja { "種別" } else { "PROTO" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hrect.min.x + c_proto + 6.0, hcy), Align2::LEFT_CENTER, if ja { "ローカル" } else { "LOCAL" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hrect.min.x + c_proto + c_addr + 6.0, hcy), Align2::LEFT_CENTER, if ja { "リモート" } else { "REMOTE" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hrect.min.x + c_proto + c_addr * 2.0 + 6.0, hcy), Align2::LEFT_CENTER, if ja { "状態" } else { "STATE" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hrect.max.x - 8.0, hcy), Align2::RIGHT_CENTER, if ja { "プロセス" } else { "PROCESS" }, hf, p.ink_dim);
 
-                    if resp.clicked() {
-                        self.selected_pid = Some(s.pid);
-                        self.tab = ActiveTab::Processes;
-                        self.notify(format!("INSPECTING {} (PID {})", s.proc_name, s.pid));
-                    }
-                    let local_cp = s.local.clone();
-                    resp.context_menu(|ui| {
-                        if ui.button("Copy local endpoint").clicked() {
-                            ctx.copy_text(local_cp.clone());
-                            ui.close_menu();
+                let row_h = 27.0_f32;
+                let vdiv = with_alpha(p.hairline, 110);
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_h, filtered.len(), |ui, range| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for idx in range {
+                            let s = filtered[idx];
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
+                            if resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                ui.painter().rect_filled(rect, Rounding::ZERO, p.hover);
+                            } else if idx % 2 == 1 {
+                                ui.painter().rect_filled(rect, Rounding::ZERO, p.row_alt);
+                            }
+                            let pt = ui.painter_at(rect);
+                            let cy = rect.center().y;
+                            let x0 = rect.min.x;
+                            let x1 = x0 + c_proto;
+                            let x2 = x1 + c_addr;
+                            let x3 = x2 + c_addr;
+                            let x4 = x3 + c_state;
+
+                            for &vx in &[x1, x2, x3, x4] {
+                                pt.line_segment([Pos2::new(vx, rect.min.y), Pos2::new(vx, rect.max.y)], Stroke::new(0.8_f32, vdiv));
+                            }
+
+                            pt.text(Pos2::new(x0 + 8.0, cy), Align2::LEFT_CENTER, &s.proto, FontId::monospace(9.5), p.ink_dim);
+                            pt.with_clip_rect(Rect::from_min_max(Pos2::new(x1 + 6.0, rect.min.y), Pos2::new(x2 - 6.0, rect.max.y)))
+                                .text(Pos2::new(x1 + 6.0, cy), Align2::LEFT_CENTER, &s.local, FontId::monospace(10.0), p.ink);
+                            pt.with_clip_rect(Rect::from_min_max(Pos2::new(x2 + 6.0, rect.min.y), Pos2::new(x3 - 6.0, rect.max.y)))
+                                .text(Pos2::new(x2 + 6.0, cy), Align2::LEFT_CENTER, &s.remote, FontId::monospace(10.0), p.ink_mid);
+                            pt.text(Pos2::new(x3 + 6.0, cy), Align2::LEFT_CENTER, &s.state, FontId::monospace(9.0), p.ink_dim);
+                            pt.with_clip_rect(Rect::from_min_max(Pos2::new(x4 + 4.0, rect.min.y), Pos2::new(rect.max.x - 8.0, rect.max.y)))
+                                .text(Pos2::new(rect.max.x - 8.0, cy), Align2::RIGHT_CENTER, &s.proc_name, FontId::proportional(11.0), p.ink);
+                            pt.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(0.8_f32, vdiv));
+
+                            if resp.clicked() {
+                                self.selected_pid = Some(s.pid);
+                                self.tab = ActiveTab::Processes;
+                                self.notify(format!("{} (PID {}) を開きました", s.proc_name, s.pid));
+                            }
+                            let local_cp = s.local.clone();
+                            resp.context_menu(|ui| {
+                                if ui.button(if ja { "ローカルアドレスをコピー" } else { "Copy local endpoint" }).clicked() {
+                                    ctx.copy_text(local_cp.clone());
+                                    ui.close_menu();
+                                }
+                            });
                         }
                     });
-                }
             });
     }
 
     fn render_network_inspector(&self, ui: &mut egui::Ui, snap: &MonitorSnapshot, p: &Palette) {
+        let ja = self.ja();
         adaptive_section_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_heading(ui, "01 / THROUGHPUT", "Live throughput", p);
+            section_heading(ui, "01 / THROUGHPUT", if ja { "リアルタイム通信量" } else { "Live throughput" }, p);
             ui.add_space(6.0);
             rule(ui, p);
-            catalog_row(ui, "DOWNLOAD", &format_rate_kbs(snap.net_rx_kbs), false, p);
-            catalog_row(ui, "UPLOAD", &format_rate_kbs(snap.net_tx_kbs), false, p);
-            catalog_row(ui, "SOCKETS", &snap.sockets.len().to_string(), false, p);
+            catalog_row(ui, if ja { "受信 (DL)" } else { "DOWNLOAD" }, &format_rate_kbs(snap.net_rx_kbs), false, p);
+            catalog_row(ui, if ja { "送信 (UL)" } else { "UPLOAD" }, &format_rate_kbs(snap.net_tx_kbs), false, p);
+            catalog_row(ui, if ja { "ソケット数" } else { "SOCKETS" }, &snap.sockets.len().to_string(), false, p);
         });
 
         ui.add_space(12.0);
 
         adaptive_section_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_heading(ui, "02 / ADAPTERS", "Adapter totals", p);
+            section_heading(ui, "02 / ADAPTERS", if ja { "アダプタ別 累計通信" } else { "Adapter totals" }, p);
             ui.add_space(6.0);
             rule(ui, p);
             for n in &snap.networks {
                 catalog_row(
                     ui,
                     &truncate_str(&n.name, 14),
-                    &format!("RX {:.1} MB  ·  TX {:.1} MB", n.total_rx_mb, n.total_tx_mb),
+                    &format!("受信 {:.1} MB  ·  送信 {:.1} MB", n.total_rx_mb, n.total_tx_mb),
                     false,
                     p,
                 );
@@ -2020,37 +2312,22 @@ impl TaskscopeApp {
     }
 
     // -----------------------------------------------------------------------
-    // TAB 4: STARTUP APPS (Proper Multi-Column Table — Zero Truncation!)
+    // TAB 4: STARTUP APPS (Bordered DataGrid Table)
     // -----------------------------------------------------------------------
     fn render_startup_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
+        let ja = self.ja();
         ui.horizontal(|ui| {
-            section_heading(ui, "STARTUP", "Windows startup apps", p);
+            section_heading(ui, "STARTUP", if ja { "スタートアップ アプリ一覧" } else { "Windows startup apps" }, p);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add(
                     TextEdit::singleline(&mut self.startup_query)
-                        .font(FontId::monospace(11.0))
+                        .font(FontId::proportional(11.5))
                         .desired_width(260.0)
-                        .hint_text("Filter startup programs..."),
+                        .hint_text(if ja { "スタートアップを検索..." } else { "Filter startup programs..." }),
                 );
             });
         });
         ui.add_space(10.0);
-        rule(ui, p);
-
-        let w = ui.available_width();
-        let c_name = 220.0_f32;
-        let c_src = 104.0_f32;
-        let c_act = 136.0_f32;
-        let c_cmd = (w - c_name - c_src - c_act).max(160.0);
-
-        // Header
-        let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
-        let hp = ui.painter_at(hrect);
-        let hcy = hrect.center().y;
-        hp.text(Pos2::new(hrect.min.x + 8.0, hcy), Align2::LEFT_CENTER, "NAME", FontId::monospace(9.0), p.ink_dim);
-        hp.text(Pos2::new(hrect.min.x + c_name, hcy), Align2::LEFT_CENTER, "SOURCE", FontId::monospace(9.0), p.ink_dim);
-        hp.text(Pos2::new(hrect.min.x + c_name + c_src, hcy), Align2::LEFT_CENTER, "COMMAND", FontId::monospace(9.0), p.ink_dim);
-        rule(ui, p);
 
         let entries = self
             .shared
@@ -2060,43 +2337,69 @@ impl TaskscopeApp {
         let q = self.startup_query.trim().to_lowercase();
         let masked = self.store.settings.privacy_mask;
 
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
+        egui::Frame::none()
+            .fill(p.card)
+            .stroke(Stroke::new(1.0_f32, p.hairline))
+            .rounding(Rounding::same(p.card_radius))
+            .inner_margin(egui::Margin::same(1.0))
             .show(ui, |ui| {
-                for ent in entries {
-                    if !q.is_empty()
-                        && !ent.name.to_lowercase().contains(&q)
-                        && !ent.command.to_lowercase().contains(&q)
-                    {
-                        continue;
-                    }
-                    let cmd_disp = mask_path(&ent.command, masked);
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(32.0);
-                        ui.add_sized(
-                            [c_name - 8.0, 26.0],
-                            egui::Label::new(RichText::new(&ent.name).size(12.0).color(p.ink)).truncate(),
-                        );
-                        ui.add_sized(
-                            [c_src - 8.0, 26.0],
-                            egui::Label::new(RichText::new(&ent.source).monospace().size(9.5).color(p.ink_dim)).truncate(),
-                        );
-                        ui.add_sized(
-                            [c_cmd - 10.0, 26.0],
-                            egui::Label::new(RichText::new(&cmd_disp).monospace().size(10.5).color(p.ink_mid)).truncate(),
-                        );
-                        if action_btn(ui, "COPY", false, p) {
-                            ctx.copy_text(ent.command.clone());
-                            self.notify(format!("COPIED  ·  {}", ent.name));
-                        }
-                        if action_btn(ui, "DIR", false, p) {
-                            if let Err(e) = open_file_location(&ent.command) {
-                                self.notify(e);
+                let w = ui.available_width();
+                let c_name = 220.0_f32;
+                let c_src = 108.0_f32;
+                let c_act = 148.0_f32;
+                let c_cmd = (w - c_name - c_src - c_act).max(160.0);
+
+                let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
+                let hp = ui.painter_at(hrect);
+                hp.rect_filled(hrect, Rounding::ZERO, p.table_header);
+                hp.line_segment([hrect.left_bottom(), hrect.right_bottom()], Stroke::new(1.0_f32, p.rule_strong));
+                let hcy = hrect.center().y;
+                let hf = if ja { FontId::proportional(10.5) } else { FontId::monospace(9.5) };
+                hp.text(Pos2::new(hrect.min.x + 10.0, hcy), Align2::LEFT_CENTER, if ja { "アプリ名" } else { "NAME" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hrect.min.x + c_name, hcy), Align2::LEFT_CENTER, if ja { "登録元" } else { "SOURCE" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hrect.min.x + c_name + c_src, hcy), Align2::LEFT_CENTER, if ja { "実行コマンド" } else { "COMMAND" }, hf, p.ink_dim);
+
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for ent in entries {
+                            if !q.is_empty()
+                                && !ent.name.to_lowercase().contains(&q)
+                                && !ent.command.to_lowercase().contains(&q)
+                            {
+                                continue;
                             }
+                            let cmd_disp = mask_path(&ent.command, masked);
+                            egui::Frame::none()
+                                .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            [c_name - 12.0, 26.0],
+                                            egui::Label::new(RichText::new(&ent.name).size(12.0).color(p.ink)).truncate(),
+                                        );
+                                        ui.add_sized(
+                                            [c_src - 8.0, 26.0],
+                                            egui::Label::new(RichText::new(&ent.source).monospace().size(9.5).color(p.ink_dim)).truncate(),
+                                        );
+                                        ui.add_sized(
+                                            [c_cmd - 12.0, 26.0],
+                                            egui::Label::new(RichText::new(&cmd_disp).monospace().size(10.5).color(p.ink_mid)).truncate(),
+                                        );
+                                        if action_btn(ui, if ja { "コピー" } else { "COPY" }, false, p) {
+                                            ctx.copy_text(ent.command.clone());
+                                            self.notify(format!("コピー完了 · {}", ent.name));
+                                        }
+                                        if action_btn(ui, if ja { "開く" } else { "DIR" }, false, p) {
+                                            if let Err(e) = open_file_location(&ent.command) {
+                                                self.notify(e);
+                                            }
+                                        }
+                                    });
+                                });
+                            rule(ui, p);
                         }
                     });
-                    rule(ui, p);
-                }
             });
     }
 
@@ -2104,15 +2407,20 @@ impl TaskscopeApp {
     // TAB 5: ALERTS
     // -----------------------------------------------------------------------
     fn render_alerts_view(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ja = self.ja();
         ui.horizontal(|ui| {
             section_heading(
                 ui,
                 &format!("ALERTS  ·  CPU >= {:.0}%  ·  RAM >= {:.0}%", self.store.settings.cpu_alert_pct, self.store.settings.ram_alert_pct),
-                "Resource guard & action log",
+                &if ja {
+                    format!("リソース監視・操作ログ (CPU {:.0}% / メモリ {:.0}% 以上)", self.store.settings.cpu_alert_pct, self.store.settings.ram_alert_pct)
+                } else {
+                    "Resource guard & action log".into()
+                },
                 p,
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if action_btn(ui, "CLEAR LOG", false, p) {
+                if action_btn(ui, if ja { "ログ消去" } else { "CLEAR LOG" }, false, p) {
                     if let Ok(mut st) = self.shared.lock() {
                         st.alerts.clear();
                     }
@@ -2120,7 +2428,6 @@ impl TaskscopeApp {
             });
         });
         ui.add_space(10.0);
-        rule(ui, p);
 
         let alerts = self
             .shared
@@ -2128,35 +2435,143 @@ impl TaskscopeApp {
             .map(|s| s.alerts.clone())
             .unwrap_or_default();
 
-        if alerts.is_empty() {
-            ui.add_space(36.0);
-            ui.label(
-                RichText::new("No alerts recorded yet. Resource spikes and process actions appear here.")
+        adaptive_section_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if alerts.is_empty() {
+                ui.add_space(28.0);
+                ui.label(
+                    RichText::new(if ja {
+                        "アラートはまだありません。CPU・メモリの高負荷やプロセス操作の履歴がここに記録されます。"
+                    } else {
+                        "No alerts recorded yet. Resource spikes and process actions appear here."
+                    })
                     .size(12.0)
                     .color(p.ink_dim),
-            );
-            return;
-        }
+                );
+                ui.add_space(28.0);
+                return;
+            }
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for ev in alerts {
+                        catalog_row(
+                            ui,
+                            &format!("{} {}", ev.timestamp.format("%H:%M:%S"), ev.kind),
+                            &ev.message,
+                            false,
+                            p,
+                        );
+                    }
+                });
+        });
+    }
 
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for ev in alerts {
-                    catalog_row(
-                        ui,
-                        &format!("{} {}", ev.timestamp.format("%H:%M:%S"), ev.kind),
-                        &ev.message,
-                        false,
-                        p,
-                    );
+    // -----------------------------------------------------------------------
+    // RUN NEW TASK MODAL (Ctrl+N)
+    // -----------------------------------------------------------------------
+    fn render_run_task_modal(&mut self, ctx: &egui::Context, p: &Palette) {
+        let ja = self.ja();
+        let screen = ctx.screen_rect();
+
+        egui::Area::new(egui::Id::new("run_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, Rounding::ZERO, with_alpha(p.canvas, 185));
+                if resp.clicked() {
+                    self.run_dialog_open = false;
                 }
+            });
+
+        let modal_w = 460.0_f32.min(screen.width() - 48.0);
+        egui::Area::new(egui::Id::new("run_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0_f32, p.rule_strong))
+                    .rounding(Rounding::same(p.card_radius))
+                    .inner_margin(egui::Margin::same(24.0))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(if ja { "新しいタスクの実行" } else { "Run new task" })
+                                    .size(17.0)
+                                    .strong()
+                                    .color(p.ink),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if window_ctrl_btn(ui, "×", true, p) {
+                                    self.run_dialog_open = false;
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(if ja {
+                                "プログラム名・コマンド・フォルダパスを入力して起動します。"
+                            } else {
+                                "Enter a program name, command, or folder path to launch."
+                            })
+                            .size(11.5)
+                            .color(p.ink_mid),
+                        );
+                        ui.add_space(12.0);
+                        let resp = ui.add(
+                            TextEdit::singleline(&mut self.run_cmd_input)
+                                .font(FontId::monospace(12.0))
+                                .desired_width(ui.available_width())
+                                .hint_text("cmd / powershell / notepad / explorer ..."),
+                        );
+                        if self.focus_run_input {
+                            resp.request_focus();
+                            self.focus_run_input = false;
+                        }
+                        let enter_hit = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            for preset in ["powershell", "cmd", "notepad", "explorer"] {
+                                if action_btn(ui, preset, false, p) {
+                                    self.run_cmd_input = preset.into();
+                                }
+                            }
+                        });
+                        ui.add_space(14.0);
+                        rule(ui, p);
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if action_btn(ui, if ja { "実行" } else { "RUN" }, true, p) || enter_hit {
+                                    let cmd = self.run_cmd_input.clone();
+                                    match run_new_task(&cmd) {
+                                        Ok(_) => {
+                                            self.run_dialog_open = false;
+                                            self.run_cmd_input.clear();
+                                            self.notify(if ja { format!("起動しました · {}", cmd) } else { format!("LAUNCHED · {}", cmd) });
+                                        }
+                                        Err(e) => self.notify(e),
+                                    }
+                                }
+                                if action_btn(ui, if ja { "キャンセル" } else { "CANCEL" }, false, p) {
+                                    self.run_dialog_open = false;
+                                }
+                            });
+                        });
+                    });
             });
     }
 
     // -----------------------------------------------------------------------
-    // SETTINGS MODAL
+    // SETTINGS MODAL (Clean Neutral Toggles, Full Japanese Localization)
     // -----------------------------------------------------------------------
     fn render_settings_modal(&mut self, ctx: &egui::Context, p: &Palette) {
+        let ja = self.ja();
         let screen = ctx.screen_rect();
 
         egui::Area::new(egui::Id::new("settings_backdrop"))
@@ -2165,33 +2580,32 @@ impl TaskscopeApp {
             .show(ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
                 ui.painter()
-                    .rect_filled(rect, Rounding::ZERO, with_alpha(p.canvas, 195));
+                    .rect_filled(rect, Rounding::ZERO, with_alpha(p.canvas, 185));
                 if resp.clicked() {
                     self.settings_open = false;
                 }
             });
 
-        let modal_w = 580.0_f32.min(screen.width() - 48.0);
+        let modal_w = 590.0_f32.min(screen.width() - 48.0);
         egui::Area::new(egui::Id::new("settings_modal"))
             .order(egui::Order::Foreground)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 egui::Frame::none()
                     .fill(p.surface)
-                    .stroke(Stroke::new(1.2_f32, p.rule_strong))
+                    .stroke(Stroke::new(1.0_f32, p.rule_strong))
                     .rounding(Rounding::same(p.card_radius))
-                    .inner_margin(egui::Margin::same(26.0))
+                    .inner_margin(egui::Margin::same(24.0))
                     .show(ui, |ui| {
                         ui.set_width(modal_w);
 
                         ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                if !p.is_fluent {
-                                    ui.label(RichText::new("TASKSCOPE // PREFERENCES").monospace().size(9.5).color(p.ink_dim));
-                                }
-                                ui.label(RichText::new("Settings").size(20.0).strong().color(p.ink));
-                            });
+                            ui.label(
+                                RichText::new(if ja { "設定" } else { "Settings" })
+                                    .size(19.0)
+                                    .strong()
+                                    .color(p.ink),
+                            );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if window_ctrl_btn(ui, "×", true, p) {
                                     self.settings_open = false;
@@ -2203,20 +2617,29 @@ impl TaskscopeApp {
                         rule(ui, p);
                         ui.add_space(14.0);
 
-                        section_heading(ui, "01 / APPEARANCE", "Theme & typography", p);
+                        section_heading(ui, "01 / APPEARANCE", if ja { "外観・言語" } else { "Appearance & language" }, p);
                         ui.add_space(8.0);
 
-                        setting_row(ui, "THEME", p, |ui| {
+                        setting_row(ui, if ja { "言語" } else { "LANGUAGE" }, p, |ui| {
+                            for &lang in Language::all() {
+                                if toggle_btn(ui, lang.label(), self.store.settings.language == lang, p) {
+                                    self.store.settings.language = lang;
+                                    self.store.save();
+                                }
+                            }
+                        });
+
+                        setting_row(ui, if ja { "テーマ" } else { "THEME" }, p, |ui| {
                             for &tk in ThemeKind::all() {
-                                if action_btn(ui, tk.label(), self.store.settings.theme == tk, p) {
+                                if toggle_btn(ui, tk.label(ja), self.store.settings.theme == tk, p) {
                                     self.apply_theme_and_save(ctx, tk);
                                 }
                             }
                         });
 
-                        setting_row(ui, "TYPOGRAPHY", p, |ui| {
+                        setting_row(ui, if ja { "フォント" } else { "FONT" }, p, |ui| {
                             for &fp in FontPreset::all() {
-                                if action_btn(ui, fp.label(), self.store.settings.font_preset == fp, p) {
+                                if toggle_btn(ui, fp.label(), self.store.settings.font_preset == fp, p) {
                                     self.store.settings.font_preset = fp;
                                     apply_fonts(ctx, fp);
                                     self.store.save();
@@ -2228,12 +2651,12 @@ impl TaskscopeApp {
                         rule(ui, p);
                         ui.add_space(12.0);
 
-                        section_heading(ui, "02 / SAMPLING & SAFETY", "Sampling & safety", p);
+                        section_heading(ui, "02 / BEHAVIOR", if ja { "更新・動作" } else { "Sampling & safety" }, p);
                         ui.add_space(8.0);
 
-                        setting_row(ui, "REFRESH", p, |ui| {
+                        setting_row(ui, if ja { "更新間隔" } else { "REFRESH" }, p, |ui| {
                             for &rr in RefreshRate::all() {
-                                if action_btn(ui, rr.label(), self.store.settings.refresh_rate == rr, p) {
+                                if toggle_btn(ui, rr.label(ja), self.store.settings.refresh_rate == rr, p) {
                                     self.store.settings.refresh_rate = rr;
                                     self.store.save();
                                     self.sync_worker_settings();
@@ -2241,19 +2664,19 @@ impl TaskscopeApp {
                             }
                         });
 
-                        setting_row(ui, "OPTIONS", p, |ui| {
-                            if action_btn(
+                        setting_row(ui, if ja { "オプション" } else { "OPTIONS" }, p, |ui| {
+                            if toggle_btn(
                                 ui,
-                                if self.store.settings.confirm_before_kill { "2-STEP KILL: ON" } else { "2-STEP KILL: OFF" },
+                                if ja { "終了前に2段階確認" } else { "2-step kill" },
                                 self.store.settings.confirm_before_kill,
                                 p,
                             ) {
                                 self.store.settings.confirm_before_kill = !self.store.settings.confirm_before_kill;
                                 self.store.save();
                             }
-                            if action_btn(
+                            if toggle_btn(
                                 ui,
-                                if self.store.settings.always_on_top { "ALWAYS ON TOP: ON" } else { "ALWAYS ON TOP: OFF" },
+                                if ja { "常に最前面" } else { "Always on top" },
                                 self.store.settings.always_on_top,
                                 p,
                             ) {
@@ -2267,9 +2690,9 @@ impl TaskscopeApp {
                                 ));
                                 self.store.save();
                             }
-                            if action_btn(
+                            if toggle_btn(
                                 ui,
-                                if self.store.settings.privacy_mask { "MASK: ON" } else { "MASK: OFF" },
+                                if ja { "プライバシーマスク" } else { "Privacy mask" },
                                 self.store.settings.privacy_mask,
                                 p,
                             ) {
@@ -2282,12 +2705,12 @@ impl TaskscopeApp {
                         rule(ui, p);
                         ui.add_space(12.0);
 
-                        section_heading(ui, "03 / RESOURCE GUARD", "Resource alerts", p);
+                        section_heading(ui, "03 / ALERTS", if ja { "アラートしきい値" } else { "Resource alerts" }, p);
                         ui.add_space(8.0);
 
-                        setting_row(ui, "CPU ALERT", p, |ui| {
+                        setting_row(ui, if ja { "CPU 警告" } else { "CPU ALERT" }, p, |ui| {
                             for v in [70.0_f32, 85.0, 95.0] {
-                                if action_btn(
+                                if toggle_btn(
                                     ui,
                                     &format!("{:.0}%", v),
                                     (self.store.settings.cpu_alert_pct - v).abs() < 0.5,
@@ -2299,9 +2722,9 @@ impl TaskscopeApp {
                                 }
                             }
                         });
-                        setting_row(ui, "RAM ALERT", p, |ui| {
+                        setting_row(ui, if ja { "メモリ警告" } else { "RAM ALERT" }, p, |ui| {
                             for v in [80.0_f32, 88.0, 95.0] {
-                                if action_btn(
+                                if toggle_btn(
                                     ui,
                                     &format!("{:.0}%", v),
                                     (self.store.settings.ram_alert_pct - v).abs() < 0.5,
@@ -2319,11 +2742,11 @@ impl TaskscopeApp {
                         ui.add_space(12.0);
 
                         ui.horizontal(|ui| {
-                            if action_btn(ui, "EXPORT JSON", false, p) {
+                            if action_btn(ui, if ja { "JSON 書き出し" } else { "EXPORT JSON" }, false, p) {
                                 self.export_json_snapshot();
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if action_btn(ui, "DONE", true, p) {
+                                if action_btn(ui, if ja { "閉じる" } else { "DONE" }, true, p) {
                                     self.settings_open = false;
                                 }
                             });
@@ -2335,7 +2758,7 @@ impl TaskscopeApp {
 
 fn section_heading(ui: &mut egui::Ui, mono_text: &str, fluent_text: &str, p: &Palette) {
     if p.is_fluent {
-        ui.label(RichText::new(fluent_text).size(13.0).strong().color(p.ink));
+        ui.label(RichText::new(fluent_text).size(12.5).strong().color(p.ink));
     } else {
         ui.label(RichText::new(mono_text).monospace().size(9.5).color(p.ink_dim));
     }
@@ -2352,7 +2775,7 @@ fn kpi_metric(ui: &mut egui::Ui, width: f32, label: &str, value: &str, ratio: f3
         Pos2::new(rect.min.x + 12.0, rect.min.y + 16.0),
         Align2::LEFT_CENTER,
         label,
-        if p.is_fluent { FontId::proportional(10.5) } else { FontId::monospace(9.0) },
+        FontId::proportional(11.0),
         p.ink_dim,
     );
     pt.text(
@@ -2364,21 +2787,24 @@ fn kpi_metric(ui: &mut egui::Ui, width: f32, label: &str, value: &str, ratio: f3
     );
 
     let bar = Rect::from_min_max(
-        Pos2::new(rect.min.x + 12.0, rect.max.y - 12.0),
-        Pos2::new(rect.max.x - 12.0, rect.max.y - 8.5),
+        Pos2::new(rect.min.x + 12.0, rect.max.y - 11.0),
+        Pos2::new(rect.max.x - 12.0, rect.max.y - 7.5),
     );
-    pt.rect_filled(bar, Rounding::same(p.radius), p.hairline);
+    let brad = Rounding::same(if p.is_fluent { 1.75 } else { 0.0 });
+    pt.rect_filled(bar, brad, p.hairline);
     pt.rect_filled(
         Rect::from_min_size(bar.min, Vec2::new(bar.width() * ratio.clamp(0.0, 1.0), bar.height())),
-        Rounding::same(p.radius),
+        brad,
         p.accent,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sort_header(
     ui: &mut egui::Ui,
     label: &str,
     width: f32,
+    height: f32,
     right_align: bool,
     col: SortCol,
     cur_col: &mut SortCol,
@@ -2391,20 +2817,20 @@ fn sort_header(
     } else {
         label.to_string()
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let (pos, align) = if right_align {
         (Pos2::new(rect.max.x - 8.0, rect.center().y), Align2::RIGHT_CENTER)
     } else {
-        (Pos2::new(rect.min.x + 8.0, rect.center().y), Align2::LEFT_CENTER)
+        (Pos2::new(rect.min.x + 10.0, rect.center().y), Align2::LEFT_CENTER)
     };
     ui.painter_at(rect).text(
         pos,
         align,
         txt,
-        FontId::monospace(9.5),
+        FontId::proportional(10.5),
         if active { p.ink } else { p.ink_dim },
     );
     if resp.clicked() {
@@ -2425,12 +2851,12 @@ fn setting_row(
 ) {
     ui.horizontal(|ui| {
         ui.add_sized(
-            [106.0, 27.0],
-            egui::Label::new(RichText::new(label).monospace().size(9.5).color(p.ink_mid)),
+            [110.0, 28.0],
+            egui::Label::new(RichText::new(label).size(11.5).color(p.ink_mid)),
         );
         ui.horizontal_wrapped(content);
     });
-    ui.add_space(5.0);
+    ui.add_space(6.0);
 }
 
 fn window_ctrl_btn(ui: &mut egui::Ui, glyph: &str, is_close: bool, p: &Palette) -> bool {

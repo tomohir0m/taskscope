@@ -5,6 +5,35 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Language {
+    Ja,
+    En,
+}
+
+impl Default for Language {
+    fn default() -> Self {
+        Self::Ja
+    }
+}
+
+impl Language {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Ja => "日本語",
+            Self::En => "English",
+        }
+    }
+
+    pub fn is_ja(&self) -> bool {
+        matches!(self, Self::Ja)
+    }
+
+    pub fn all() -> &'static [Language] {
+        &[Self::Ja, Self::En]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PerfVizMode {
     Overview,
     Cores,
@@ -13,12 +42,21 @@ pub enum PerfVizMode {
 }
 
 impl PerfVizMode {
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Overview => "01 OVERVIEW",
-            Self::Cores => "02 CORES",
-            Self::Memory => "03 MEMORY",
-            Self::GpuIo => "04 GPU / IO",
+    pub fn label(&self, ja: bool) -> &'static str {
+        if ja {
+            match self {
+                Self::Overview => "01 概要",
+                Self::Cores => "02 コア別",
+                Self::Memory => "03 メモリ",
+                Self::GpuIo => "04 GPU・I/O",
+            }
+        } else {
+            match self {
+                Self::Overview => "01 OVERVIEW",
+                Self::Cores => "02 CORES",
+                Self::Memory => "03 MEMORY",
+                Self::GpuIo => "04 GPU / IO",
+            }
         }
     }
 
@@ -46,12 +84,22 @@ pub enum RefreshRate {
 }
 
 impl RefreshRate {
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self, ja: bool) -> &'static str {
         match self {
-            Self::Ms500 => "0.5S",
-            Self::Sec1 => "1S",
-            Self::Sec2 => "2S",
-            Self::Sec5 => "5S",
+            Self::Ms500 => "0.5秒",
+            Self::Sec1 => "1秒",
+            Self::Sec2 => "2秒",
+            Self::Sec5 => "5秒",
+            Self::Paused => if ja { "一時停止" } else { "PAUSED" },
+        }
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::Ms500 => "0.5s",
+            Self::Sec1 => "1s",
+            Self::Sec2 => "2s",
+            Self::Sec5 => "5s",
             Self::Paused => "PAUSE",
         }
     }
@@ -79,6 +127,8 @@ impl RefreshRate {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub language: Language,
     pub theme: ThemeKind,
     pub font_preset: FontPreset,
     pub perf_mode: PerfVizMode,
@@ -93,6 +143,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            language: Language::Ja,
             theme: ThemeKind::Noir,
             font_preset: FontPreset::IbmPlex,
             perf_mode: PerfVizMode::Overview,
