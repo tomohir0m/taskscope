@@ -1,41 +1,45 @@
 # TASKSCOPE
 
-Lightweight, high-functionality Rust Task Manager for Windows with **Japanese / English localization** and switchable **Swiss Monochrome (`NOIR` / `PAPER`)** and **Calm Windows 11 (`WIN11 DARK` / `WIN11 LIGHT`)** themes.
+Windows 向けの軽量・高機能な Rust 製タスクマネージャーです。
+**日本語 / English ローカライズ** と、**モノクローム (`NOIR` / `PAPER`)**・**Windows 11 (`Win11 ダーク` / `Win11 ライト`)** のテーマ切替に対応しています。
 
-## Dual Aesthetic Modes
+## 2 つの UI テーマ
 
-- **Swiss Monochrome (`NOIR` / `PAPER`)**: Sharp `2px` architectural top-nav studio, subtle 26px dot-grid stage, crisp bordered DataGrid rows, high-contrast black/white inversion.
-- **Calm Windows 11 (`WIN11 DARK` / `WIN11 LIGHT`)**: Left Fluent navigation sidebar (`188px`) with minimalist vector icons & vertical accent pill, crisp `4px` controls, `8px` Mica cards, neutral selection surfaces, and warm-amber Task Manager heat cells.
+- **モノクローム (`NOIR` / `PAPER`)**: シャープな `2px` 設計、ドットグリッド背景、高コントラストな白黒反転レイアウト。
+- **Windows 11 (`Win11 ダーク` / `Win11 ライト`)**: 左サイドバーナビゲーション、WinUI 3 準拠の角丸（コントロール `4px` / カード `8px`）、ニュートラルな選択面、タスクマネージャー準拠の暖色ヒートセル。
 
-## Features
+## 主な機能
 
-| Tab / Tool | Highlights |
+| 画面 / ツール | 主な機能 |
 |---|---|
-| **プロセス (`PROCESSES`)** | Bordered DataGrid (`一覧 / ツリー / グループ`) with continuous vector tree guides, expand/collapse chevrons, count pills, warm-amber CPU/RAM heat shading, **RAM Trim (`メモリ整理`)**, **Child Processes & Active Sockets**, Priority & CPU Core Affinity editor, Suspend/Resume, safe 2-step End Task & Kill Tree |
-| **パフォーマンス (`PERFORMANCE`)** | `01 概要` (4-ch oscilloscope + hover scrubber), `02 コア` (live sparklines per logical core), `03 メモリ` (stacked RAM/Swap + clickable top consumers), `04 GPU / I/O` (NVIDIA GPU/VRAM/temp + Disk/Net dual graphs + storage volumes) + SVG/JSON export |
-| **ネットワーク (`NETWORK`)** | Bordered TCP/UDP socket DataGrid (`すべて / 待機中 / 接続中`), click to jump to owning process, right-click copy endpoint, adapter RX/TX totals |
-| **スタートアップ (`STARTUP`)** | Bordered DataGrid with **Windows 11 `StartupApproved` Enable/Disable toggle**, `すべて / 有効 / 無効` filter, localized Japanese sources, Copy command & Open file location |
-| **アラート (`ALERTS`)** | Resource Guard spike monitor (configurable CPU/RAM thresholds) & process action history |
-| **ファイルロック犯人検索 (`Ctrl+L`)** | Native Windows Restart Manager API (`rstrtmgr.dll`) to detect which process locks any file or folder (also supports **Drag & Drop** onto the window) with 1-click View / Open Location / End Task |
-| **ウィンドウ特定 (`Ctrl+Shift+W`)** | Countdown (`3s` / `5s` / immediate) → click any window on screen (even if minimized) to reveal its source `.exe` file, window title, PID, and 1-click Open Location |
-| **新規タスク実行 (`Ctrl+N`)** | Quick command/app launcher modal with presets (`powershell`, `cmd`, `notepad`, `explorer`) |
+| **プロセス** | 一覧・ツリー・グループ切替、ベクター階層線＆開閉シェブロン、CPU/メモリ暖色ヒート表示、メモリ整理、優先度・CPUコア割当、一時停止/再開、子プロセス＆使用中ソケット表示、2段階確認つき終了・ツリー終了 |
+| **パフォーマンス** | `01 概要`（4ch 波形＋ホバー計測）、`02 コア`（全論理コア個別スパークライン）、`03 メモリ`（使用内訳＋上位プロセスへジャンプ）、`04 GPU / I/O`（NVIDIA GPU/VRAM/温度・ディスク/通信グラフ・ボリューム一覧）、SVG/JSON 書き出し |
+| **ネットワーク** | TCP/UDP ソケット一覧（`すべて / 待機中 / 接続中`）、クリックで所有プロセスへジャンプ、右クリックコピー、アダプタ別累計通信量 |
+| **スタートアップ** | Windows 11 `StartupApproved` 互換の **有効 / 無効切替**、`すべて / 有効 / 無効` フィルタ、登録元の日本語表示、コマンドコピー・場所を開く |
+| **アラート** | CPU/メモリしきい値超過の自動監視とプロセス操作履歴ログ |
+| **ファイルロック犯人検索** | Windows Restart Manager API で削除できないファイル/フォルダのロック元プロセスを特定（ウィンドウへのドラッグ＆ドロップ対応）、そのまま表示・場所を開く・終了 |
+| **ウィンドウ特定** | カウントダウン後に任意ウィンドウをクリックして元 `.exe` ファイル・タイトル・PID を特定（最小化中でも自動復帰） |
+| **新規タスク実行** | コマンド・アプリ・フォルダを直接起動（`powershell` / `cmd` / `notepad` / `explorer` プリセット付き） |
 
-## Shortcuts
+## ショートカットキー
 
-| Shortcut | Action |
+| キー | 動作 |
 |---|---|
-| `Ctrl+F` | Focus process search |
-| `Ctrl+N` | Open Run New Task modal |
-| `Ctrl+L` | Open File Lock Finder modal |
-| `Ctrl+Shift+W` | Start Window Picker (countdown + click capture) |
-| `↑` / `↓` | Navigate process list |
-| `Del` | Trigger safe 2-step End Task |
-| `Space` | Pause / resume sampling |
-| `F5` | Force immediate refresh |
-| `Ctrl+,` | Open / close Settings modal |
+| `Ctrl+F` | プロセス検索にフォーカス |
+| `Ctrl+N` | 新しいタスクの実行モーダルを開く |
+| `Ctrl+L` | ファイルロック犯人検索を開く |
+| `Ctrl+Shift+W` | ウィンドウ特定を開始 |
+| `↑` / `↓` | プロセス行を上下移動 |
+| `Del` | 選択プロセスのタスク終了（2段階確認対応） |
+| `Space` | 更新の一時停止 / 再開 |
+| `F5` | 今すぐ最新情報に更新 |
+| `Ctrl+,` | 設定画面を開く / 閉じる |
 
-## Run
+## 起動方法
+
+[Releases](https://github.com/tomohir0m/taskscope/releases) から `taskscope.exe` をダウンロードして実行するか、ローカルでビルドして起動してください。
 
 ```powershell
+cargo build --release
 .\target\release\taskscope.exe
 ```
