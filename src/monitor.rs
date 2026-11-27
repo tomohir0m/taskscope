@@ -10,10 +10,11 @@ use sysinfo::{Disks, Networks, Pid, ProcessesToUpdate, System};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub const MAX_HISTORY: usize = 120;
+pub const MAX_CORE_HISTORY: usize = 40;
 pub const MAX_PROC_HISTORY: usize = 48;
 
 // ---------------------------------------------------------------------------
-// Minimal Native Windows FFI (Priority Control + Suspend / Resume)
+// Native Windows FFI (Priority, Suspend/Resume, Handles, Arch, CPU Affinity)
 // ---------------------------------------------------------------------------
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ProcessPriority {
@@ -37,11 +38,11 @@ impl ProcessPriority {
 
     pub fn win_class(&self) -> u32 {
         match self {
-            Self::Idle => 0x0000_0040,        // IDLE_PRIORITY_CLASS
-            Self::BelowNormal => 0x0000_4000, // BELOW_NORMAL_PRIORITY_CLASS
-            Self::Normal => 0x0000_0020,      // NORMAL_PRIORITY_CLASS
-            Self::AboveNormal => 0x0000_8000, // ABOVE_NORMAL_PRIORITY_CLASS
-            Self::High => 0x0000_0080,        // HIGH_PRIORITY_CLASS
+            Self::Idle => 0x0000_0040,
+            Self::BelowNormal => 0x0000_4000,
+            Self::Normal => 0x0000_0020,
+            Self::AboveNormal => 0x0000_8000,
+            Self::High => 0x0000_0080,
         }
     }
 
@@ -67,12 +68,22 @@ impl ProcessPriority {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcessExtraDetails {
+    pub priority: Option<ProcessPriority>,
+    pub handle_count: Option<u32>,
+    pub is_wow64_x86: Option<bool>,
+    pub affinity_mask: Option<usize>,
+    pub system_affinity_mask: Option<usize>,
+}
+
 #[cfg(windows)]
 mod win_proc {
-    use super::ProcessPriority;
+    use super::{ProcessExtraDetails, ProcessPriority};
     use std::ffi::c_void;
 
     const PROCESS_SET_INFORMATION: u32 = 0x0200;
+    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
 
@@ -82,6 +93,14 @@ mod win_proc {
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn SetPriorityClass(handle: *mut c_void, priority_class: u32) -> i32;
         fn GetPriorityClass(handle: *mut c_void) -> u32;
+        fn GetProcessHandleCount(handle: *mut c_void, out_count: *mut u32) -> i32;
+        fn IsWow64Process(handle: *mut c_void, out_wow64: *mut i32) -> i32;
+        fn GetProcessAffinityMask(
+            handle: *mut c_void,
+            proc_mask: *mut usize,
+            sys_mask: *mut usize,
+        ) -> i32;
+        fn SetProcessAffinityMask(handle: *mut c_void, proc_mask: usize) -> i32;
     }
 
     #[link(name = "ntdll")]
@@ -90,16 +109,39 @@ mod win_proc {
         fn NtResumeProcess(handle: *mut c_void) -> i32;
     }
 
-    pub fn get_priority(pid: u32) -> Option<ProcessPriority> {
+    pub fn query_extra_details(pid: u32) -> ProcessExtraDetails {
+        let mut out = ProcessExtraDetails::default();
         unsafe {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            // Try full query first for affinity + handles, fallback to limited
+            let mut h = OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid);
             if h.is_null() {
-                return None;
+                h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            }
+            if h.is_null() {
+                return out;
             }
             let cls = GetPriorityClass(h);
+            out.priority = ProcessPriority::from_win_class(cls);
+
+            let mut hc = 0u32;
+            if GetProcessHandleCount(h, &mut hc) != 0 {
+                out.handle_count = Some(hc);
+            }
+
+            let mut wow = 0i32;
+            if IsWow64Process(h, &mut wow) != 0 {
+                out.is_wow64_x86 = Some(wow != 0);
+            }
+
+            let mut pm: usize = 0;
+            let mut sm: usize = 0;
+            if GetProcessAffinityMask(h, &mut pm, &mut sm) != 0 {
+                out.affinity_mask = Some(pm);
+                out.system_affinity_mask = Some(sm);
+            }
             CloseHandle(h);
-            ProcessPriority::from_win_class(cls)
         }
+        out
     }
 
     pub fn set_priority(pid: u32, prio: ProcessPriority) -> Result<(), String> {
@@ -114,6 +156,25 @@ mod win_proc {
                 Ok(())
             } else {
                 Err(format!("FAILED TO SET PRIORITY (PID {})", pid))
+            }
+        }
+    }
+
+    pub fn set_affinity(pid: u32, mask: usize) -> Result<(), String> {
+        if mask == 0 {
+            return Err("AT LEAST 1 CORE REQUIRED".into());
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+            if h.is_null() {
+                return Err(format!("ACCESS DENIED (PID {})", pid));
+            }
+            let ok = SetProcessAffinityMask(h, mask);
+            CloseHandle(h);
+            if ok != 0 {
+                Ok(())
+            } else {
+                Err(format!("FAILED TO SET AFFINITY (PID {})", pid))
             }
         }
     }
@@ -151,12 +212,16 @@ mod win_proc {
     }
 }
 
-pub fn get_process_priority(pid: u32) -> Option<ProcessPriority> {
-    win_proc::get_priority(pid)
+pub fn query_process_extra(pid: u32) -> ProcessExtraDetails {
+    win_proc::query_extra_details(pid)
 }
 
 pub fn set_process_priority(pid: u32, prio: ProcessPriority) -> Result<(), String> {
     win_proc::set_priority(pid, prio)
+}
+
+pub fn set_process_affinity(pid: u32, mask: usize) -> Result<(), String> {
+    win_proc::set_affinity(pid, mask)
 }
 
 pub fn suspend_process(pid: u32) -> Result<(), String> {
@@ -168,14 +233,25 @@ pub fn resume_process(pid: u32) -> Result<(), String> {
 }
 
 pub fn open_file_location(exe_path: &str) -> Result<(), String> {
-    if exe_path.is_empty() || exe_path == "—" {
+    let cleaned = extract_exe_from_command(exe_path);
+    if cleaned.is_empty() || cleaned == "—" {
         return Err("NO EXECUTABLE PATH".into());
     }
     Command::new("explorer.exe")
-        .arg(format!("/select,{}", exe_path))
+        .arg(format!("/select,{}", cleaned))
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+pub fn extract_exe_from_command(cmd: &str) -> String {
+    let t = cmd.trim();
+    if let Some(rest) = t.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return rest[..end].to_string();
+        }
+    }
+    t.split_whitespace().next().unwrap_or("").to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -229,9 +305,20 @@ pub struct GpuMetrics {
 pub struct SystemHistoryPoint {
     pub cpu_pct: f32,
     pub ram_pct: f32,
-    pub disk_kbs: f64,
-    pub net_kbs: f64,
+    pub disk_read_kbs: f64,
+    pub disk_write_kbs: f64,
+    pub net_rx_kbs: f64,
+    pub net_tx_kbs: f64,
     pub gpu_pct: f32,
+}
+
+impl SystemHistoryPoint {
+    pub fn disk_total_kbs(&self) -> f64 {
+        self.disk_read_kbs + self.disk_write_kbs
+    }
+    pub fn net_total_kbs(&self) -> f64 {
+        self.net_rx_kbs + self.net_tx_kbs
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -292,6 +379,7 @@ pub struct MonitorSnapshot {
 pub struct MonitorShared {
     pub snapshot: Option<MonitorSnapshot>,
     pub history: VecDeque<SystemHistoryPoint>,
+    pub core_history: Vec<VecDeque<f32>>,
     pub proc_history: HashMap<u32, VecDeque<(f32, f64)>>,
     pub suspended_pids: HashMap<u32, bool>,
     pub alerts: VecDeque<AlertEvent>,
@@ -309,7 +397,7 @@ impl MonitorShared {
             kind: kind.into(),
             message: message.into(),
         });
-        while self.alerts.len() > 80 {
+        while self.alerts.len() > 100 {
             self.alerts.pop_back();
         }
     }
@@ -325,6 +413,7 @@ pub fn spawn_monitor_worker(
     let shared = Arc::new(Mutex::new(MonitorShared {
         snapshot: None,
         history: VecDeque::with_capacity(MAX_HISTORY + 1),
+        core_history: Vec::new(),
         proc_history: HashMap::new(),
         suspended_pids: HashMap::new(),
         alerts: VecDeque::new(),
@@ -346,13 +435,11 @@ pub fn spawn_monitor_worker(
             .or_else(System::name)
             .unwrap_or_else(|| "Windows".into());
 
-        // Load Windows startup entries once in the background
         let startup = collect_startup_entries();
         if let Ok(mut st) = worker_shared.lock() {
             st.startup_entries = startup;
         }
 
-        // Warm-up short delay so first CPU delta is accurate
         thread::sleep(Duration::from_millis(240));
 
         let mut last_tick = Instant::now();
@@ -360,7 +447,7 @@ pub fn spawn_monitor_worker(
         let mut last_sock_poll = Instant::now() - Duration::from_secs(10);
         let mut last_alert_at = Instant::now() - Duration::from_secs(30);
         let mut cached_gpu = GpuMetrics {
-            name: fallback_gpu_name.clone(),
+            name: fallback_gpu_name,
             util_pct: 0.0,
             vram_used_mb: 0.0,
             vram_total_mb: 0.0,
@@ -385,7 +472,7 @@ pub fn spawn_monitor_worker(
                     .unwrap_or(false);
 
             if !should_sample {
-                thread::sleep(Duration::from_millis(120));
+                thread::sleep(Duration::from_millis(100));
                 continue;
             }
 
@@ -462,7 +549,6 @@ pub fn spawn_monitor_worker(
                 });
             }
 
-            // Network adapters
             let mut net_rx_kbs = 0.0_f64;
             let mut net_tx_kbs = 0.0_f64;
             let mut net_list: Vec<NetAdapterInfo> = Vec::new();
@@ -485,7 +571,6 @@ pub fn spawn_monitor_worker(
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
 
-            // Disks
             let mut disk_list: Vec<DiskVolumeInfo> = disks
                 .iter()
                 .map(|d| {
@@ -501,7 +586,6 @@ pub fn spawn_monitor_worker(
                 .collect();
             disk_list.sort_by(|a, b| a.mount.cmp(&b.mount));
 
-            // Optional NVIDIA GPU live telemetry (every 2s)
             if nvidia_available && last_gpu_poll.elapsed() >= Duration::from_secs(2) {
                 last_gpu_poll = Instant::now();
                 match query_nvidia_smi() {
@@ -510,7 +594,6 @@ pub fn spawn_monitor_worker(
                 }
             }
 
-            // Lightweight socket overview (every 3s)
             if last_sock_poll.elapsed() >= Duration::from_secs(3) || forced {
                 last_sock_poll = Instant::now();
                 cached_sockets = collect_socket_briefs(&pid_name_map);
@@ -525,8 +608,10 @@ pub fn spawn_monitor_worker(
             let hist_pt = SystemHistoryPoint {
                 cpu_pct: cpu_total_pct,
                 ram_pct,
-                disk_kbs: total_disk_read_kbs + total_disk_write_kbs,
-                net_kbs: net_rx_kbs + net_tx_kbs,
+                disk_read_kbs: total_disk_read_kbs,
+                disk_write_kbs: total_disk_write_kbs,
+                net_rx_kbs,
+                net_tx_kbs,
                 gpu_pct: cached_gpu.util_pct,
             };
 
@@ -540,7 +625,7 @@ pub fn spawn_monitor_worker(
                 logical_cores,
                 uptime_secs: System::uptime(),
                 cpu_total_pct,
-                cpu_per_core,
+                cpu_per_core: cpu_per_core.clone(),
                 ram_used_gb,
                 ram_total_gb,
                 swap_used_gb,
@@ -557,7 +642,19 @@ pub fn spawn_monitor_worker(
             };
 
             if let Ok(mut st) = worker_shared.lock() {
-                // Record per-process sparkline history for active / tracked processes
+                // Per-core rolling sparklines
+                if st.core_history.len() != cpu_per_core.len() {
+                    st.core_history = vec![VecDeque::with_capacity(MAX_CORE_HISTORY + 1); cpu_per_core.len()];
+                }
+                for (i, &val) in cpu_per_core.iter().enumerate() {
+                    let dq = &mut st.core_history[i];
+                    dq.push_back(val);
+                    while dq.len() > MAX_CORE_HISTORY {
+                        dq.pop_front();
+                    }
+                }
+
+                // Per-process rolling sparklines
                 let mut alive_pids: HashMap<u32, ()> = HashMap::new();
                 for p in &snap.processes {
                     alive_pids.insert(p.pid, ());
@@ -575,17 +672,12 @@ pub fn spawn_monitor_worker(
                 st.proc_history.retain(|pid, _| alive_pids.contains_key(pid));
                 st.suspended_pids.retain(|pid, _| alive_pids.contains_key(pid));
 
-                // Spike alerts (throttled to max 1 per 10s)
                 if last_alert_at.elapsed() >= Duration::from_secs(10) {
                     if cpu_total_pct >= cpu_thr {
                         let top = snap
                             .processes
                             .iter()
-                            .max_by(|a, b| {
-                                a.cpu_pct
-                                    .partial_cmp(&b.cpu_pct)
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                            })
+                            .max_by(|a, b| a.cpu_pct.partial_cmp(&b.cpu_pct).unwrap_or(std::cmp::Ordering::Equal))
                             .map(|p| format!("{} ({:.1}%)", p.name, p.cpu_pct))
                             .unwrap_or_default();
                         st.push_alert(
@@ -596,10 +688,7 @@ pub fn spawn_monitor_worker(
                     } else if ram_pct >= ram_thr {
                         st.push_alert(
                             "RAM HIGH",
-                            format!(
-                                "{:.1} / {:.1} GB ({:.1}% >= {:.0}%)",
-                                ram_used_gb, ram_total_gb, ram_pct, ram_thr
-                            ),
+                            format!("{:.1} / {:.1} GB ({:.1}% >= {:.0}%)", ram_used_gb, ram_total_gb, ram_pct, ram_thr),
                         );
                         last_alert_at = Instant::now();
                     }
@@ -629,7 +718,7 @@ pub fn kill_single_process(pid: u32) -> Result<(), String> {
     if proc_.kill() {
         Ok(())
     } else {
-        Err(format!("FAILED TO TERMINATE PID {} (PERMISSION?)", pid))
+        Err(format!("ACCESS DENIED (PID {})", pid))
     }
 }
 
@@ -645,7 +734,6 @@ pub fn kill_process_tree(root_pid: u32, all_procs: &[ProcessEntry]) -> Result<us
         }
         idx += 1;
     }
-    // Kill children first, then root
     to_kill.reverse();
     let mut killed = 0usize;
     let mut sys = System::new();
@@ -661,7 +749,7 @@ pub fn kill_process_tree(root_pid: u32, all_procs: &[ProcessEntry]) -> Result<us
     if killed > 0 {
         Ok(killed)
     } else {
-        Err(format!("FAILED TO TERMINATE TREE (PID {})", root_pid))
+        Err(format!("ACCESS DENIED (PID {})", root_pid))
     }
 }
 
@@ -736,7 +824,7 @@ fn collect_socket_briefs(pid_names: &HashMap<u32, String>) -> Vec<SocketBrief> {
             pid,
             proc_name,
         });
-        if rows.len() >= 120 {
+        if rows.len() >= 180 {
             break;
         }
     }

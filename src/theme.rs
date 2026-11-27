@@ -567,3 +567,76 @@ pub fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
     let bl = (a.b() as f32 * (1.0 - t) + b.b() as f32 * t) as u8;
     Color32::from_rgb(r, g, bl)
 }
+
+/// Subtle Task-Manager heat tint for high CPU/Memory cells (calm amber/blue in Win11, clean luminance in Mono).
+pub fn heat_tint(ratio: f32, p: &Palette) -> Color32 {
+    let r = ratio.clamp(0.0, 1.0);
+    if r < 0.08 {
+        return Color32::TRANSPARENT;
+    }
+    if p.is_fluent {
+        if r >= 0.55 {
+            with_alpha(p.warn, (24.0 + r * 44.0) as u8)
+        } else {
+            with_alpha(p.accent, (14.0 + r * 38.0) as u8)
+        }
+    } else {
+        with_alpha(p.ink, (10.0 + r * 36.0) as u8)
+    }
+}
+
+/// Draws clean minimalist 14x14 vector icons for the calm Windows 11 left sidebar.
+pub fn draw_nav_icon(painter: &egui::Painter, rect: Rect, index: usize, color: Color32) {
+    let s = Stroke::new(1.3_f32, color);
+    let r = rect.shrink(1.5);
+    match index {
+        // 0: Processes (3 crisp horizontal list rows)
+        0 => {
+            for k in 0..3 {
+                let y = r.min.y + 2.0 + k as f32 * ((r.height() - 4.0) / 2.0);
+                painter.line_segment([Pos2::new(r.min.x, y), Pos2::new(r.max.x, y)], s);
+            }
+        }
+        // 1: Performance (oscilloscope pulse line)
+        1 => {
+            let pts = vec![
+                Pos2::new(r.min.x, r.center().y + 1.0),
+                Pos2::new(r.min.x + r.width() * 0.28, r.center().y + 1.0),
+                Pos2::new(r.min.x + r.width() * 0.44, r.min.y + 1.0),
+                Pos2::new(r.min.x + r.width() * 0.62, r.max.y - 1.0),
+                Pos2::new(r.min.x + r.width() * 0.78, r.center().y + 1.0),
+                Pos2::new(r.max.x, r.center().y + 1.0),
+            ];
+            painter.add(egui::Shape::line(pts, s));
+        }
+        // 2: Network (2 opposite transfer arrows)
+        2 => {
+            let y1 = r.min.y + r.height() * 0.30;
+            let y2 = r.min.y + r.height() * 0.72;
+            painter.line_segment([Pos2::new(r.min.x, y1), Pos2::new(r.max.x, y1)], s);
+            painter.line_segment([Pos2::new(r.max.x - 3.0, y1 - 2.5), Pos2::new(r.max.x, y1)], s);
+            painter.line_segment([Pos2::new(r.max.x - 3.0, y1 + 2.5), Pos2::new(r.max.x, y1)], s);
+            painter.line_segment([Pos2::new(r.min.x, y2), Pos2::new(r.max.x, y2)], s);
+            painter.line_segment([Pos2::new(r.min.x + 3.0, y2 - 2.5), Pos2::new(r.min.x, y2)], s);
+            painter.line_segment([Pos2::new(r.min.x + 3.0, y2 + 2.5), Pos2::new(r.min.x, y2)], s);
+        }
+        // 3: Startup (power/launch square + upward arrow)
+        3 => {
+            painter.rect_stroke(r.shrink(0.5), Rounding::same(2.0), s);
+            painter.line_segment([Pos2::new(r.center().x, r.max.y - 3.0), Pos2::new(r.center().x, r.min.y + 3.0)], s);
+            painter.line_segment([Pos2::new(r.center().x - 2.5, r.min.y + 5.5), Pos2::new(r.center().x, r.min.y + 3.0)], s);
+            painter.line_segment([Pos2::new(r.center().x + 2.5, r.min.y + 5.5), Pos2::new(r.center().x, r.min.y + 3.0)], s);
+        }
+        // 4: Alerts (minimal bell/triangle)
+        _ => {
+            let pts = vec![
+                Pos2::new(r.center().x, r.min.y + 1.0),
+                Pos2::new(r.max.x, r.max.y - 1.0),
+                Pos2::new(r.min.x, r.max.y - 1.0),
+                Pos2::new(r.center().x, r.min.y + 1.0),
+            ];
+            painter.add(egui::Shape::line(pts, s));
+            painter.circle_filled(Pos2::new(r.center().x, r.max.y - 3.5), 1.0, color);
+        }
+    }
+}

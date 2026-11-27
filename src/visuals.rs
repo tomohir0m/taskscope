@@ -10,12 +10,12 @@ pub struct PerfInteraction {
     pub clicked_pid: Option<u32>,
 }
 
-/// Renders the Performance Exhibition Plate adapting automatically to Swiss Monochrome OR Calm Win11 Fluent.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_perf_plate(
     ui: &mut egui::Ui,
     snap: &MonitorSnapshot,
     history: &VecDeque<SystemHistoryPoint>,
+    core_history: &[VecDeque<f32>],
     mode: PerfVizMode,
     size: Vec2,
     p: &Palette,
@@ -33,7 +33,7 @@ pub fn draw_perf_plate(
 
     let res = match mode {
         PerfVizMode::Overview => draw_mode_overview(&painter, content, snap, history, hover_pos, p),
-        PerfVizMode::Cores => draw_mode_cores(&painter, content, snap, hover_pos, p),
+        PerfVizMode::Cores => draw_mode_cores(&painter, content, snap, core_history, hover_pos, p),
         PerfVizMode::Memory => draw_mode_memory(&painter, content, snap, hover_pos, clicked_pos, p),
         PerfVizMode::GpuIo => draw_mode_gpu_io(&painter, content, snap, history, hover_pos, p),
     };
@@ -52,7 +52,6 @@ fn draw_adaptive_plate_frame(
     p: &Palette,
 ) -> Rect {
     if p.is_fluent {
-        // Calm Windows 11 Fluent Card Frame (soft 8px corners, zero harsh crop marks)
         painter.rect(
             rect,
             Rounding::same(p.card_radius),
@@ -61,7 +60,6 @@ fn draw_adaptive_plate_frame(
         );
         rect.shrink2(Vec2::new(20.0, 18.0))
     } else {
-        // Swiss Monochrome Exhibition Plate (matte well + L crop marks + 1-word cutouts)
         painter.rect(
             rect,
             Rounding::same(3.0),
@@ -100,7 +98,7 @@ fn draw_adaptive_plate_frame(
 }
 
 // ---------------------------------------------------------------------------
-// 01 OVERVIEW — 4-Channel Synchronized Live Oscilloscope with Scrubbing
+// 01 OVERVIEW — 4-Channel Synchronized Oscilloscope with Grid & Y-Axis Ticks
 // ---------------------------------------------------------------------------
 fn draw_mode_overview(
     painter: &egui::Painter,
@@ -111,17 +109,11 @@ fn draw_mode_overview(
     p: &Palette,
 ) -> PerfInteraction {
     let gap = 12.0_f32;
-    let ch_h = ((area.height() - gap * 3.0) / 4.0).max(52.0);
+    let ch_h = ((area.height() - gap * 3.0) / 4.0).max(58.0);
     let n = history.len();
 
-    let max_disk = history
-        .iter()
-        .map(|h| h.disk_kbs)
-        .fold(256.0_f64, f64::max);
-    let max_net = history
-        .iter()
-        .map(|h| h.net_kbs)
-        .fold(128.0_f64, f64::max);
+    let max_disk = history.iter().map(|h| h.disk_total_kbs()).fold(256.0_f64, f64::max);
+    let max_net = history.iter().map(|h| h.net_total_kbs()).fold(128.0_f64, f64::max);
 
     let ram_pct = if snap.ram_total_gb > 0.0 {
         (snap.ram_used_gb / snap.ram_total_gb * 100.0) as f32
@@ -129,68 +121,88 @@ fn draw_mode_overview(
         0.0
     };
 
-    let channels: [(&str, String, Vec<f32>, f32); 4] = [
+    let channels: [(&str, String, String, Vec<f32>, f32); 4] = [
         (
-            "CPU",
+            if p.is_fluent { "CPU" } else { "CPU" },
             format!("{:.1}%  ·  {} MHz", snap.cpu_total_pct, snap.cpu_freq_mhz),
+            "100%".into(),
             history.iter().map(|h| h.cpu_pct).collect(),
             100.0,
         ),
         (
-            "MEMORY",
+            if p.is_fluent { "Memory" } else { "MEMORY" },
             format!("{:.1} / {:.1} GB  ({:.0}%)", snap.ram_used_gb, snap.ram_total_gb, ram_pct),
+            "100%".into(),
             history.iter().map(|h| h.ram_pct).collect(),
             100.0,
         ),
         (
-            "DISK IO",
+            if p.is_fluent { "Disk I/O" } else { "DISK IO" },
             format!("R {}  ·  W {}", format_rate_kbs(snap.disk_read_kbs), format_rate_kbs(snap.disk_write_kbs)),
-            history.iter().map(|h| h.disk_kbs as f32).collect(),
+            format_rate_kbs(max_disk),
+            history.iter().map(|h| h.disk_total_kbs() as f32).collect(),
             max_disk as f32,
         ),
         (
-            "NETWORK",
+            if p.is_fluent { "Network" } else { "NETWORK" },
             format!("↓ {}  ·  ↑ {}", format_rate_kbs(snap.net_rx_kbs), format_rate_kbs(snap.net_tx_kbs)),
-            history.iter().map(|h| h.net_kbs as f32).collect(),
+            format_rate_kbs(max_net),
+            history.iter().map(|h| h.net_total_kbs() as f32).collect(),
             max_net as f32,
         ),
     ];
 
-    let mut hover_idx: Option<usize> = None;
-    let plot_l = area.min.x + 2.0;
+    let y_axis_w = 46.0_f32;
+    let plot_l = area.min.x + y_axis_w;
     let plot_r = area.max.x - 2.0;
     let plot_w = (plot_r - plot_l).max(60.0);
 
+    let mut hover_idx: Option<usize> = None;
     if let Some(hp) = hover_pos {
-        if area.contains(hp) && n >= 2 {
+        if area.contains(hp) && hp.x >= plot_l && n >= 2 {
             let t = ((hp.x - plot_l) / plot_w).clamp(0.0, 1.0);
             hover_idx = Some((t * (n - 1) as f32).round() as usize);
         }
     }
 
-    for (ci, (title, current_str, values, max_val)) in channels.iter().enumerate() {
+    for (ci, (title, current_str, y_max_lbl, values, max_val)) in channels.iter().enumerate() {
         let top = area.min.y + ci as f32 * (ch_h + gap);
         let box_rect = Rect::from_min_size(Pos2::new(area.min.x, top), Vec2::new(area.width(), ch_h));
 
-        // Channel header
         painter.text(
             Pos2::new(box_rect.min.x + 2.0, box_rect.min.y + 8.0),
             Align2::LEFT_CENTER,
             *title,
-            FontId::monospace(10.0),
-            if p.is_fluent { p.ink } else { p.ink_mid },
+            if p.is_fluent { FontId::proportional(11.0) } else { FontId::monospace(10.0) },
+            p.ink,
         );
         painter.text(
             Pos2::new(box_rect.max.x - 2.0, box_rect.min.y + 8.0),
             Align2::RIGHT_CENTER,
             current_str,
             FontId::monospace(10.0),
-            p.ink,
+            p.ink_mid,
         );
 
         let graph = Rect::from_min_max(
             Pos2::new(plot_l, box_rect.min.y + 20.0),
             Pos2::new(plot_r, box_rect.max.y - 2.0),
+        );
+
+        // Y-axis top & bottom scale ticks
+        painter.text(
+            Pos2::new(plot_l - 6.0, graph.min.y + 5.0),
+            Align2::RIGHT_CENTER,
+            y_max_lbl,
+            FontId::monospace(8.0),
+            p.ink_dim,
+        );
+        painter.text(
+            Pos2::new(plot_l - 6.0, graph.max.y - 4.0),
+            Align2::RIGHT_CENTER,
+            "0",
+            FontId::monospace(8.0),
+            p.ink_dim,
         );
 
         painter.rect(
@@ -200,12 +212,16 @@ fn draw_mode_overview(
             Stroke::new(1.0_f32, p.hairline),
         );
 
-        // Mid reference hairline (50%)
-        let mid_y = graph.center().y;
-        painter.line_segment(
-            [Pos2::new(graph.min.x + 1.0, mid_y), Pos2::new(graph.max.x - 1.0, mid_y)],
-            Stroke::new(0.8_f32, with_alpha(p.hairline, 130)),
-        );
+        // Subtle gridlines (25%, 50%, 75% horizontal + 4 vertical intervals)
+        let grid_s = Stroke::new(0.7_f32, with_alpha(p.hairline, 115));
+        for frac in [0.25_f32, 0.5, 0.75] {
+            let y = graph.min.y + graph.height() * frac;
+            painter.line_segment([Pos2::new(graph.min.x + 1.0, y), Pos2::new(graph.max.x - 1.0, y)], grid_s);
+        }
+        for frac in [0.25_f32, 0.5, 0.75] {
+            let x = graph.min.x + graph.width() * frac;
+            painter.line_segment([Pos2::new(x, graph.min.y + 1.0), Pos2::new(x, graph.max.y - 1.0)], grid_s);
+        }
 
         if values.len() >= 2 {
             let max_v = max_val.max(1.0);
@@ -217,11 +233,10 @@ fn draw_mode_overview(
                 pts.push(Pos2::new(x, y));
             }
 
-            // Soft fill under curve
             let fill_col = if p.is_fluent {
                 p.accent_soft
             } else {
-                with_alpha(p.ink, 20)
+                with_alpha(p.ink, 18)
             };
             for i in 0..(pts.len() - 1) {
                 let quad = vec![
@@ -257,8 +272,8 @@ fn draw_mode_overview(
                 n.saturating_sub(1 + hi),
                 h.cpu_pct,
                 h.ram_pct,
-                format_rate_kbs(h.disk_kbs),
-                format_rate_kbs(h.net_kbs)
+                format_rate_kbs(h.disk_total_kbs()),
+                format_rate_kbs(h.net_total_kbs())
             ));
         }
     }
@@ -270,12 +285,13 @@ fn draw_mode_overview(
 }
 
 // ---------------------------------------------------------------------------
-// 02 CORES — Per-Core Logical CPU Matrix
+// 02 CORES — Per-Core Live Sparkline Matrix (Every Logical Core!)
 // ---------------------------------------------------------------------------
 fn draw_mode_cores(
     painter: &egui::Painter,
     area: Rect,
     snap: &MonitorSnapshot,
+    core_history: &[VecDeque<f32>],
     hover_pos: Option<Pos2>,
     p: &Palette,
 ) -> PerfInteraction {
@@ -284,7 +300,6 @@ fn draw_mode_cores(
         return PerfInteraction::default();
     }
 
-    // Header summary
     painter.text(
         Pos2::new(area.min.x + 2.0, area.min.y + 8.0),
         Align2::LEFT_CENTER,
@@ -295,8 +310,8 @@ fn draw_mode_cores(
     painter.text(
         Pos2::new(area.max.x - 2.0, area.min.y + 8.0),
         Align2::RIGHT_CENTER,
-        format!("TOTAL {:.1}%", snap.cpu_total_pct),
-        FontId::monospace(10.5),
+        format!("TOTAL {:.1}%  ·  {} MHz", snap.cpu_total_pct, snap.cpu_freq_mhz),
+        FontId::monospace(10.0),
         p.ink,
     );
 
@@ -307,14 +322,14 @@ fn draw_mode_cores(
     } else if count <= 12 {
         4
     } else if count <= 24 {
-        6
+        4
     } else {
-        8
+        6
     };
     let rows = (count + cols - 1) / cols;
     let gap = 7.0_f32;
     let cw = (grid_area.width() - gap * (cols - 1) as f32) / cols as f32;
-    let ch = ((grid_area.height() - gap * (rows - 1) as f32) / rows as f32).min(96.0);
+    let ch = ((grid_area.height() - gap * (rows - 1) as f32) / rows as f32).clamp(44.0, 110.0);
 
     let mut hover_telemetry = None;
 
@@ -327,7 +342,6 @@ fn draw_mode_cores(
         );
         let tile = Rect::from_min_size(tl, Vec2::new(cw, ch));
         let hovered = hover_pos.map(|hp| tile.contains(hp)).unwrap_or(false);
-        let norm = (pct / 100.0).clamp(0.0, 1.0);
 
         let bg = if hovered {
             p.hover
@@ -339,45 +353,66 @@ fn draw_mode_cores(
         let border = if hovered { p.accent } else { p.hairline };
         painter.rect(tile, Rounding::same(p.radius), bg, Stroke::new(1.0_f32, border));
 
-        // Vertical load fill rising from bottom of tile
-        let fill_h = (tile.height() - 2.0) * norm;
-        if fill_h > 1.0 {
-            let fill_rect = Rect::from_min_max(
-                Pos2::new(tile.min.x + 1.0, tile.max.y - 1.0 - fill_h),
-                Pos2::new(tile.max.x - 1.0, tile.max.y - 1.0),
-            );
-            let fill_col = if p.is_fluent {
-                with_alpha(p.accent, (32.0 + norm * 75.0) as u8)
-            } else {
-                with_alpha(p.ink, (18.0 + norm * 68.0) as u8)
-            };
-            painter.rect_filled(fill_rect, Rounding::same(p.radius), fill_col);
-            // Crisp crest line on top of load bar
-            painter.line_segment(
-                [fill_rect.left_top(), fill_rect.right_top()],
-                Stroke::new(1.5_f32, if p.is_fluent { p.accent } else { p.ink }),
-            );
+        // Live sparkline inside each core tile!
+        let spark_rect = Rect::from_min_max(
+            Pos2::new(tile.min.x + 2.0, tile.min.y + 20.0),
+            Pos2::new(tile.max.x - 2.0, tile.max.y - 2.0),
+        );
+        let mut peak = pct;
+        if let Some(dq) = core_history.get(idx) {
+            if dq.len() >= 2 {
+                let mut pts = Vec::with_capacity(dq.len());
+                for (si, &sv) in dq.iter().enumerate() {
+                    if sv > peak {
+                        peak = sv;
+                    }
+                    let x = spark_rect.min.x + (si as f32 / (dq.len() - 1) as f32) * spark_rect.width();
+                    let y = spark_rect.max.y - (sv / 100.0).clamp(0.0, 1.0) * spark_rect.height();
+                    pts.push(Pos2::new(x, y));
+                }
+                let fill = if p.is_fluent {
+                    p.accent_soft
+                } else {
+                    with_alpha(p.ink, 20)
+                };
+                for i in 0..(pts.len() - 1) {
+                    let quad = vec![
+                        pts[i],
+                        pts[i + 1],
+                        Pos2::new(pts[i + 1].x, spark_rect.max.y),
+                        Pos2::new(pts[i].x, spark_rect.max.y),
+                    ];
+                    painter.add(Shape::convex_polygon(quad, fill, Stroke::NONE));
+                }
+                let line_col = if p.is_fluent {
+                    if pct >= 85.0 { p.warn } else { p.accent }
+                } else {
+                    p.ink
+                };
+                painter.add(Shape::line(pts, Stroke::new(1.3_f32, line_col)));
+            }
         }
 
+        // Core label (top-left) & current % (top-right)
         painter.text(
-            Pos2::new(tile.min.x + 7.0, tile.min.y + 12.0),
+            Pos2::new(tile.min.x + 7.0, tile.min.y + 11.0),
             Align2::LEFT_CENTER,
             format!("C{:02}", idx),
-            FontId::monospace(9.0),
+            FontId::monospace(8.5),
             p.ink_dim,
         );
         painter.text(
-            Pos2::new(tile.max.x - 7.0, tile.max.y - 12.0),
+            Pos2::new(tile.max.x - 7.0, tile.min.y + 11.0),
             Align2::RIGHT_CENTER,
             format!("{:.0}%", pct),
-            FontId::monospace(11.5),
-            if norm > 0.75 { p.ink } else { p.ink_mid },
+            FontId::monospace(10.0),
+            if pct >= 70.0 { p.ink } else { p.ink_mid },
         );
 
         if hovered {
             hover_telemetry = Some(format!(
-                "CORE {:02}  ·  {:.1}%  ·  {} MHz",
-                idx, pct, snap.cpu_freq_mhz
+                "CORE {:02}  ·  NOW {:.1}%  ·  PEAK {:.1}%  ·  {} MHz",
+                idx, pct, peak, snap.cpu_freq_mhz
             ));
         }
     }
@@ -389,7 +424,7 @@ fn draw_mode_cores(
 }
 
 // ---------------------------------------------------------------------------
-// 03 MEMORY — Interactive Memory Allocation & Top Consumers Map
+// 03 MEMORY — Stacked RAM Bar + Interactive Top Memory Consumers
 // ---------------------------------------------------------------------------
 fn draw_mode_memory(
     painter: &egui::Painter,
@@ -404,13 +439,17 @@ fn draw_mode_memory(
     } else {
         0.0
     };
+    let swap_ratio = if snap.swap_total_gb > 0.0 {
+        (snap.swap_used_gb / snap.swap_total_gb) as f32
+    } else {
+        0.0
+    };
 
-    // Top RAM bar
     painter.text(
         Pos2::new(area.min.x + 2.0, area.min.y + 8.0),
         Align2::LEFT_CENTER,
         format!(
-            "PHYSICAL RAM  ·  {:.1} / {:.1} GB ({:.1}%)",
+            "PHYSICAL RAM  ·  {:.2} / {:.2} GB  ({:.1}%)",
             snap.ram_used_gb,
             snap.ram_total_gb,
             ram_ratio * 100.0
@@ -421,36 +460,49 @@ fn draw_mode_memory(
     painter.text(
         Pos2::new(area.max.x - 2.0, area.min.y + 8.0),
         Align2::RIGHT_CENTER,
-        format!("SWAP {:.1} / {:.1} GB", snap.swap_used_gb, snap.swap_total_gb),
+        format!("FREE {:.2} GB", (snap.ram_total_gb - snap.ram_used_gb).max(0.0)),
         FontId::monospace(9.5),
         p.ink_dim,
     );
 
-    let bar_rect = Rect::from_min_size(Pos2::new(area.min.x, area.min.y + 22.0), Vec2::new(area.width(), 18.0));
+    let bar_rect = Rect::from_min_size(Pos2::new(area.min.x, area.min.y + 22.0), Vec2::new(area.width(), 16.0));
     painter.rect(bar_rect, Rounding::same(p.radius), p.well, Stroke::new(1.0_f32, p.hairline));
     let used_w = (bar_rect.width() - 2.0) * ram_ratio.clamp(0.0, 1.0);
     painter.rect_filled(
         Rect::from_min_size(Pos2::new(bar_rect.min.x + 1.0, bar_rect.min.y + 1.0), Vec2::new(used_w, bar_rect.height() - 2.0)),
         Rounding::same(p.radius),
-        if p.is_fluent { p.accent } else { p.ink },
+        p.accent,
     );
 
-    // Top 12 Memory Consumers ranked interactive bars (click to inspect in PROCESSES!)
-    let list_top = bar_rect.max.y + 18.0;
+    // Secondary Swap bar
+    let swap_y = bar_rect.max.y + 10.0;
+    painter.text(
+        Pos2::new(area.min.x + 2.0, swap_y),
+        Align2::LEFT_CENTER,
+        format!("SWAP / COMMIT  ·  {:.2} / {:.2} GB", snap.swap_used_gb, snap.swap_total_gb),
+        FontId::monospace(9.0),
+        p.ink_dim,
+    );
+    let sbar = Rect::from_min_size(Pos2::new(area.min.x, swap_y + 10.0), Vec2::new(area.width(), 6.0));
+    painter.rect_filled(sbar, Rounding::same(p.radius), p.hairline);
+    painter.rect_filled(
+        Rect::from_min_size(sbar.min, Vec2::new(sbar.width() * swap_ratio.clamp(0.0, 1.0), sbar.height())),
+        Rounding::same(p.radius),
+        p.ink_mid,
+    );
+
+    // Top Memory Consumers (click to inspect in PROCESSES)
+    let list_top = sbar.max.y + 18.0;
     painter.text(
         Pos2::new(area.min.x + 2.0, list_top),
         Align2::LEFT_CENTER,
-        "TOP MEMORY PROCESSES  ·  CLICK TO INSPECT",
-        FontId::monospace(9.5),
+        if p.is_fluent { "Top memory processes (click to inspect)" } else { "TOP MEMORY CONSUMERS" },
+        if p.is_fluent { FontId::proportional(10.5) } else { FontId::monospace(9.5) },
         p.ink_dim,
     );
 
     let mut by_mem: Vec<_> = snap.processes.iter().collect();
-    by_mem.sort_by(|a, b| {
-        b.memory_mb
-            .partial_cmp(&a.memory_mb)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    by_mem.sort_by(|a, b| b.memory_mb.partial_cmp(&a.memory_mb).unwrap_or(std::cmp::Ordering::Equal));
 
     let rows_area = Rect::from_min_max(Pos2::new(area.min.x, list_top + 14.0), area.max);
     let row_h = 26.0_f32;
@@ -477,9 +529,9 @@ fn draw_mode_memory(
             Stroke::new(1.0_f32, if hovered { p.accent } else { p.hairline }),
         );
         let bar_fill = if p.is_fluent {
-            with_alpha(p.accent, if hovered { 58 } else { 34 })
+            with_alpha(p.accent, if hovered { 54 } else { 30 })
         } else {
-            with_alpha(p.ink, if hovered { 42 } else { 22 })
+            with_alpha(p.ink, if hovered { 40 } else { 20 })
         };
         painter.rect_filled(
             Rect::from_min_size(Pos2::new(r.min.x + 1.0, r.min.y + 1.0), Vec2::new((r.width() - 2.0) * norm, r.height() - 2.0)),
@@ -487,6 +539,11 @@ fn draw_mode_memory(
             bar_fill,
         );
 
+        let pct_total = if snap.ram_total_gb > 0.0 {
+            (pr.memory_mb / (snap.ram_total_gb * 1024.0)) * 100.0
+        } else {
+            0.0
+        };
         painter.text(
             Pos2::new(r.min.x + 10.0, r.center().y),
             Align2::LEFT_CENTER,
@@ -497,15 +554,15 @@ fn draw_mode_memory(
         painter.text(
             Pos2::new(r.max.x - 10.0, r.center().y),
             Align2::RIGHT_CENTER,
-            format!("{:.1} MB  ·  PID {}", pr.memory_mb, pr.pid),
+            format!("{:.1} MB ({:.1}%)  ·  PID {}", pr.memory_mb, pct_total, pr.pid),
             FontId::monospace(10.0),
             p.ink_mid,
         );
 
         if hovered {
             hover_telemetry = Some(format!(
-                "{} [PID {}]  ·  {:.1} MB  ·  CPU {:.1}%",
-                pr.name, pr.pid, pr.memory_mb, pr.cpu_pct
+                "{} [PID {}]  ·  {:.1} MB ({:.1}%)  ·  CPU {:.1}%",
+                pr.name, pr.pid, pr.memory_mb, pct_total, pr.cpu_pct
             ));
         }
     }
@@ -517,7 +574,7 @@ fn draw_mode_memory(
 }
 
 // ---------------------------------------------------------------------------
-// 04 GPU / IO — GPU Utilization, VRAM, Temp/Power + Disk & Network Gauges
+// 04 GPU / IO — GPU Telemetry + Dual-Line Disk R/W & Net Down/Up Waveforms
 // ---------------------------------------------------------------------------
 fn draw_mode_gpu_io(
     painter: &egui::Painter,
@@ -529,15 +586,15 @@ fn draw_mode_gpu_io(
 ) -> PerfInteraction {
     let gpu = &snap.gpu;
 
-    // Top half: GPU Telemetry Chart
-    let gpu_h = area.height() * 0.54;
+    // Top 42%: GPU Utilization + VRAM
+    let gpu_h = area.height() * 0.40;
     let gpu_rect = Rect::from_min_size(area.min, Vec2::new(area.width(), gpu_h));
 
     painter.text(
         Pos2::new(gpu_rect.min.x + 2.0, gpu_rect.min.y + 8.0),
         Align2::LEFT_CENTER,
         &gpu.name,
-        FontId::monospace(10.5),
+        FontId::monospace(10.0),
         p.ink,
     );
     let gpu_right = if gpu.live_telemetry {
@@ -550,7 +607,7 @@ fn draw_mode_gpu_io(
         }
         s
     } else {
-        "GPU TELEMETRY (NON-NVIDIA)".into()
+        "ADAPTER".into()
     };
     painter.text(
         Pos2::new(gpu_rect.max.x - 2.0, gpu_rect.min.y + 8.0),
@@ -560,77 +617,94 @@ fn draw_mode_gpu_io(
         p.ink_mid,
     );
 
-    let chart = Rect::from_min_max(
-        Pos2::new(gpu_rect.min.x, gpu_rect.min.y + 24.0),
-        Pos2::new(gpu_rect.max.x, gpu_rect.max.y - 34.0),
+    let gchart = Rect::from_min_max(
+        Pos2::new(gpu_rect.min.x, gpu_rect.min.y + 22.0),
+        Pos2::new(gpu_rect.max.x, gpu_rect.max.y - 28.0),
     );
-    painter.rect(chart, Rounding::same(p.radius), p.well, Stroke::new(1.0_f32, p.hairline));
+    let g_vals: Vec<f32> = history.iter().map(|h| h.gpu_pct).collect();
+    draw_dual_chart(painter, gchart, &g_vals, &[], 100.0, p);
 
-    let gpu_vals: Vec<f32> = history.iter().map(|h| h.gpu_pct).collect();
-    if gpu_vals.len() >= 2 {
-        let mut pts = Vec::with_capacity(gpu_vals.len());
-        for (i, &v) in gpu_vals.iter().enumerate() {
-            let x = chart.min.x + (i as f32 / (gpu_vals.len() - 1) as f32) * chart.width();
-            let y = chart.max.y - 2.0 - (v / 100.0).clamp(0.0, 1.0) * (chart.height() - 4.0);
-            pts.push(Pos2::new(x, y));
-        }
-        let line_col = if p.is_fluent { p.accent } else { p.ink };
-        let fill_col = if p.is_fluent { p.accent_soft } else { with_alpha(p.ink, 20) };
-        for i in 0..(pts.len() - 1) {
-            let quad = vec![
-                pts[i],
-                pts[i + 1],
-                Pos2::new(pts[i + 1].x, chart.max.y - 1.0),
-                Pos2::new(pts[i].x, chart.max.y - 1.0),
-            ];
-            painter.add(Shape::convex_polygon(quad, fill_col, Stroke::NONE));
-        }
-        painter.add(Shape::line(pts, Stroke::new(1.6_f32, line_col)));
-    }
-
-    // VRAM bar below GPU chart
-    let vram_y = chart.max.y + 10.0;
     let vram_ratio = if gpu.vram_total_mb > 0.0 {
         (gpu.vram_used_mb / gpu.vram_total_mb) as f32
     } else {
         0.0
     };
+    let vy = gchart.max.y + 8.0;
     painter.text(
-        Pos2::new(gpu_rect.min.x + 2.0, vram_y),
+        Pos2::new(gpu_rect.min.x + 2.0, vy),
         Align2::LEFT_CENTER,
         if gpu.vram_total_mb > 0.0 {
             format!("VRAM  {:.0} / {:.0} MB ({:.0}%)", gpu.vram_used_mb, gpu.vram_total_mb, vram_ratio * 100.0)
         } else {
             "VRAM  —".into()
         },
-        FontId::monospace(9.5),
-        p.ink_mid,
+        FontId::monospace(9.0),
+        p.ink_dim,
     );
-    let vbar = Rect::from_min_size(Pos2::new(gpu_rect.min.x, vram_y + 10.0), Vec2::new(gpu_rect.width(), 8.0));
+    let vbar = Rect::from_min_size(Pos2::new(gpu_rect.min.x, vy + 10.0), Vec2::new(gpu_rect.width(), 6.0));
     painter.rect_filled(vbar, Rounding::same(p.radius), p.hairline);
     painter.rect_filled(
         Rect::from_min_size(vbar.min, Vec2::new(vbar.width() * vram_ratio.clamp(0.0, 1.0), vbar.height())),
         Rounding::same(p.radius),
-        if p.is_fluent { p.accent } else { p.ink },
+        p.accent,
     );
 
-    // Bottom half: Disk Volumes + Live I/O Summary
-    let bot_top = gpu_rect.max.y + 14.0;
-    painter.line_segment(
-        [Pos2::new(area.min.x, bot_top - 6.0), Pos2::new(area.max.x, bot_top - 6.0)],
-        Stroke::new(1.0_f32, p.hairline),
-    );
+    // Middle 34%: Side-by-side Dual-Line DISK (Read/Write) & NETWORK (Down/Up) Oscilloscopes
+    let io_top = gpu_rect.max.y + 14.0;
+    let io_h = area.height() * 0.31;
+    let col_gap = 12.0_f32;
+    let half_w = (area.width() - col_gap) * 0.5;
+
+    let disk_box = Rect::from_min_size(Pos2::new(area.min.x, io_top), Vec2::new(half_w, io_h));
+    let net_box = Rect::from_min_size(Pos2::new(area.min.x + half_w + col_gap, io_top), Vec2::new(half_w, io_h));
+
+    // Disk Read vs Write
+    painter.text(Pos2::new(disk_box.min.x + 2.0, disk_box.min.y + 7.0), Align2::LEFT_CENTER, "DISK R / W", FontId::monospace(9.5), p.ink);
     painter.text(
-        Pos2::new(area.min.x + 2.0, bot_top + 6.0),
-        Align2::LEFT_CENTER,
-        "STORAGE VOLUMES",
-        FontId::monospace(9.5),
-        p.ink_dim,
+        Pos2::new(disk_box.max.x - 2.0, disk_box.min.y + 7.0),
+        Align2::RIGHT_CENTER,
+        format!("{} / {}", format_rate_kbs(snap.disk_read_kbs), format_rate_kbs(snap.disk_write_kbs)),
+        FontId::monospace(9.0),
+        p.ink_mid,
+    );
+    let dr: Vec<f32> = history.iter().map(|h| h.disk_read_kbs as f32).collect();
+    let dw: Vec<f32> = history.iter().map(|h| h.disk_write_kbs as f32).collect();
+    let dmax = dr.iter().chain(dw.iter()).copied().fold(256.0_f32, f32::max);
+    draw_dual_chart(
+        painter,
+        Rect::from_min_max(Pos2::new(disk_box.min.x, disk_box.min.y + 19.0), disk_box.max),
+        &dr,
+        &dw,
+        dmax,
+        p,
     );
 
-    let mut y = bot_top + 22.0;
-    for d in snap.disks.iter().take(4) {
-        if y + 26.0 > area.max.y {
+    // Network RX vs TX
+    painter.text(Pos2::new(net_box.min.x + 2.0, net_box.min.y + 7.0), Align2::LEFT_CENTER, "NET ↓ / ↑", FontId::monospace(9.5), p.ink);
+    painter.text(
+        Pos2::new(net_box.max.x - 2.0, net_box.min.y + 7.0),
+        Align2::RIGHT_CENTER,
+        format!("{} / {}", format_rate_kbs(snap.net_rx_kbs), format_rate_kbs(snap.net_tx_kbs)),
+        FontId::monospace(9.0),
+        p.ink_mid,
+    );
+    let nr: Vec<f32> = history.iter().map(|h| h.net_rx_kbs as f32).collect();
+    let nt: Vec<f32> = history.iter().map(|h| h.net_tx_kbs as f32).collect();
+    let nmax = nr.iter().chain(nt.iter()).copied().fold(128.0_f32, f32::max);
+    draw_dual_chart(
+        painter,
+        Rect::from_min_max(Pos2::new(net_box.min.x, net_box.min.y + 19.0), net_box.max),
+        &nr,
+        &nt,
+        nmax,
+        p,
+    );
+
+    // Bottom: Storage Volume Bars
+    let vol_top = io_top + io_h + 14.0;
+    let mut y = vol_top;
+    for d in snap.disks.iter().take(3) {
+        if y + 22.0 > area.max.y {
             break;
         }
         let ratio = if d.total_gb > 0.0 {
@@ -641,25 +715,25 @@ fn draw_mode_gpu_io(
         painter.text(
             Pos2::new(area.min.x + 2.0, y),
             Align2::LEFT_CENTER,
-            format!("{}  ({})", d.mount, d.fs),
-            FontId::monospace(10.0),
+            format!("{}  {}", d.mount, d.fs),
+            FontId::monospace(9.5),
             p.ink,
         );
         painter.text(
             Pos2::new(area.max.x - 2.0, y),
             Align2::RIGHT_CENTER,
             format!("{:.0} / {:.0} GB ({:.0}%)", d.used_gb, d.total_gb, ratio * 100.0),
-            FontId::monospace(9.5),
+            FontId::monospace(9.0),
             p.ink_mid,
         );
-        let r = Rect::from_min_size(Pos2::new(area.min.x, y + 10.0), Vec2::new(area.width(), 6.0));
+        let r = Rect::from_min_size(Pos2::new(area.min.x, y + 9.0), Vec2::new(area.width(), 5.0));
         painter.rect_filled(r, Rounding::same(p.radius), p.hairline);
         painter.rect_filled(
             Rect::from_min_size(r.min, Vec2::new(r.width() * ratio.clamp(0.0, 1.0), r.height())),
             Rounding::same(p.radius),
-            if p.is_fluent { p.accent } else { p.ink },
+            p.accent,
         );
-        y += 28.0;
+        y += 24.0;
     }
 
     let hover_telemetry = hover_pos.filter(|hp| area.contains(*hp)).map(|_| {
@@ -678,7 +752,59 @@ fn draw_mode_gpu_io(
     }
 }
 
-/// Renders a compact live sparkline for a selected process (CPU or Memory history).
+fn draw_dual_chart(
+    painter: &egui::Painter,
+    rect: Rect,
+    primary: &[f32],
+    secondary: &[f32],
+    max_val: f32,
+    p: &Palette,
+) {
+    painter.rect(rect, Rounding::same(p.radius), p.well, Stroke::new(1.0_f32, p.hairline));
+    let mid_y = rect.center().y;
+    painter.line_segment(
+        [Pos2::new(rect.min.x + 1.0, mid_y), Pos2::new(rect.max.x - 1.0, mid_y)],
+        Stroke::new(0.7_f32, with_alpha(p.hairline, 120)),
+    );
+    let max_v = max_val.max(1.0);
+
+    if secondary.len() >= 2 {
+        let pts: Vec<Pos2> = secondary
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let x = rect.min.x + 1.0 + (i as f32 / (secondary.len() - 1) as f32) * (rect.width() - 2.0);
+                let y = rect.max.y - 2.0 - (v / max_v).clamp(0.0, 1.0) * (rect.height() - 4.0);
+                Pos2::new(x, y)
+            })
+            .collect();
+        painter.add(Shape::line(pts, Stroke::new(1.1_f32, p.ink_dim)));
+    }
+
+    if primary.len() >= 2 {
+        let pts: Vec<Pos2> = primary
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let x = rect.min.x + 1.0 + (i as f32 / (primary.len() - 1) as f32) * (rect.width() - 2.0);
+                let y = rect.max.y - 2.0 - (v / max_v).clamp(0.0, 1.0) * (rect.height() - 4.0);
+                Pos2::new(x, y)
+            })
+            .collect();
+        let fill = if p.is_fluent { p.accent_soft } else { with_alpha(p.ink, 18) };
+        for i in 0..(pts.len() - 1) {
+            let quad = vec![
+                pts[i],
+                pts[i + 1],
+                Pos2::new(pts[i + 1].x, rect.max.y - 1.0),
+                Pos2::new(pts[i].x, rect.max.y - 1.0),
+            ];
+            painter.add(Shape::convex_polygon(quad, fill, Stroke::NONE));
+        }
+        painter.add(Shape::line(pts, Stroke::new(1.5_f32, p.accent)));
+    }
+}
+
 pub fn draw_mini_sparkline(
     ui: &mut egui::Ui,
     label: &str,
@@ -721,7 +847,6 @@ pub fn draw_mini_sparkline(
     }
 }
 
-/// Generates a clean Vector SVG snapshot of the current CPU & RAM telemetry.
 pub fn generate_perf_svg(
     snap: &MonitorSnapshot,
     history: &VecDeque<SystemHistoryPoint>,
