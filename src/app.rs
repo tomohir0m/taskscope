@@ -1,10 +1,13 @@
 use crate::monitor::{
-    find_file_lockers, format_duration, format_rate_kbs, inspect_window_under_cursor,
-    is_left_mouse_down, is_picker_cancel_down, kill_process_tree, kill_single_process, mask_path,
-    open_file_location, query_process_extra, refresh_startup_entries, resume_process,
-    run_new_task, set_process_affinity, set_process_priority, set_startup_enabled,
-    spawn_monitor_worker, suspend_process, trim_process_working_set, FileLockerInfo, MonitorShared,
-    MonitorSnapshot, PickedWindowInfo, ProcessEntry, ProcessExtraDetails, ProcessPriority,
+    find_file_lockers, format_duration, format_rate_kbs, get_window_control_state,
+    inspect_window_under_cursor, is_left_mouse_down, is_picker_cancel_down, is_window_alive,
+    kill_process_tree, kill_single_process, mask_path, open_file_location, query_process_extra,
+    query_wake_locks, refresh_startup_entries, relaunch_as_admin, reset_window_control,
+    resume_process, run_new_task, set_process_affinity, set_process_priority, set_startup_enabled,
+    set_window_borderless, set_window_click_through, set_window_opacity, set_window_topmost,
+    spawn_monitor_worker, suspend_process, trim_process_working_set, FileLockerInfo, LifecycleKind,
+    MonitorShared, MonitorSnapshot, PickedWindowInfo, ProcessEntry, ProcessExtraDetails,
+    ProcessPriority, WakeLockReport,
 };
 use crate::store::{Language, PerfVizMode, PersistedStore, RefreshRate};
 use crate::theme::{
@@ -27,6 +30,7 @@ enum ActiveTab {
     Performance,
     Network,
     Startup,
+    Diagnostics,
     Alerts,
 }
 
@@ -38,6 +42,7 @@ impl ActiveTab {
                 Self::Performance => "パフォーマンス",
                 Self::Network => "ネットワーク",
                 Self::Startup => "スタートアップ",
+                Self::Diagnostics => "診断",
                 Self::Alerts => "アラート",
             }
         } else if fluent {
@@ -46,6 +51,7 @@ impl ActiveTab {
                 Self::Performance => "Performance",
                 Self::Network => "Network",
                 Self::Startup => "Startup apps",
+                Self::Diagnostics => "Diagnostics",
                 Self::Alerts => "Alerts",
             }
         } else {
@@ -54,6 +60,7 @@ impl ActiveTab {
                 Self::Performance => "PERFORMANCE",
                 Self::Network => "NETWORK",
                 Self::Startup => "STARTUP",
+                Self::Diagnostics => "DIAGNOSTICS",
                 Self::Alerts => "ALERTS",
             }
         }
@@ -65,7 +72,8 @@ impl ActiveTab {
             Self::Performance => 1,
             Self::Network => 2,
             Self::Startup => 3,
-            Self::Alerts => 4,
+            Self::Diagnostics => 4,
+            Self::Alerts => 5,
         }
     }
 
@@ -75,9 +83,43 @@ impl ActiveTab {
             Self::Performance,
             Self::Network,
             Self::Startup,
+            Self::Diagnostics,
             Self::Alerts,
         ]
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiagSubTab {
+    SpikeReplay,
+    Lifecycle,
+    Focus,
+    Clipboard,
+    WakeLocks,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpikeMetric {
+    Cpu,
+    Memory,
+    Disk,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LifecycleFilter {
+    All,
+    Brief,
+    Spawn,
+    Exit,
+}
+
+#[derive(Debug, Clone)]
+struct ModifiedWindowEntry {
+    hwnd: isize,
+    proc_name: String,
+    title: String,
+    orig_style: i32,
+    orig_ex_style: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,10 +216,19 @@ pub struct TaskscopeApp {
     lock_results: Option<Result<Vec<FileLockerInfo>, String>>,
     focus_lock_input: bool,
 
-    // Window Picker modal (Ctrl+Shift+W)
+    // Window Picker & Control modal (Ctrl+Shift+W)
     picker_open: bool,
     picker_delay_secs: u64,
     picker_runtime: Arc<Mutex<PickerRuntime>>,
+    modified_windows: HashMap<isize, ModifiedWindowEntry>,
+
+    // Diagnostics tab state
+    diag_tab: DiagSubTab,
+    spike_metric: SpikeMetric,
+    selected_spike_idx: Option<usize>,
+    lifecycle_filter: LifecycleFilter,
+    diag_query: String,
+    wake_report: Option<WakeLockReport>,
 
     // Process state
     proc_view: ProcViewMode,
@@ -243,6 +294,13 @@ impl TaskscopeApp {
                 status: PickerStatus::Idle,
                 just_captured: false,
             })),
+            modified_windows: HashMap::new(),
+            diag_tab: DiagSubTab::SpikeReplay,
+            spike_metric: SpikeMetric::Cpu,
+            selected_spike_idx: None,
+            lifecycle_filter: LifecycleFilter::All,
+            diag_query: String::new(),
+            wake_report: None,
             proc_view: ProcViewMode::Flat,
             proc_filter: ProcFilter::All,
             sort_col: SortCol::Cpu,
@@ -261,6 +319,39 @@ impl TaskscopeApp {
             startup_filter: StartupFilter::All,
             hover_telemetry: None,
             toast: None,
+        }
+    }
+
+    fn open_window_control_direct(&mut self, info: PickedWindowInfo) {
+        if let Ok(mut rt) = self.picker_runtime.lock() {
+            rt.generation = rt.generation.wrapping_add(1);
+            rt.just_captured = false;
+            rt.status = PickerStatus::Captured(info);
+        }
+        self.picker_open = true;
+        self.settings_open = false;
+        self.run_dialog_open = false;
+        self.lock_finder_open = false;
+    }
+
+    fn ensure_window_backup(&mut self, info: &PickedWindowInfo) {
+        if !self.modified_windows.contains_key(&info.hwnd) {
+            if let Some(st) = get_window_control_state(info.hwnd) {
+                self.modified_windows.insert(
+                    info.hwnd,
+                    ModifiedWindowEntry {
+                        hwnd: info.hwnd,
+                        proc_name: info.proc_name.clone(),
+                        title: if info.window_title.is_empty() {
+                            info.proc_name.clone()
+                        } else {
+                            info.window_title.clone()
+                        },
+                        orig_style: st.orig_style,
+                        orig_ex_style: st.orig_ex_style,
+                    },
+                );
+            }
         }
     }
 
@@ -1252,6 +1343,14 @@ impl eframe::App for TaskscopeApp {
                         );
                         self.render_startup_view(&mut full_ui, ctx, &p);
                     }
+                    ActiveTab::Diagnostics => {
+                        let mut full_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(full_rect.shrink2(Vec2::new(22.0, 16.0)))
+                                .layout(Layout::top_down(Align::LEFT)),
+                        );
+                        self.render_diagnostics_view(&mut full_ui, ctx, &p);
+                    }
                     ActiveTab::Alerts => {
                         let mut full_ui = ui.new_child(
                             egui::UiBuilder::new()
@@ -1359,7 +1458,8 @@ impl TaskscopeApp {
                     } else {
                         tab.label(ja, false).to_string()
                     };
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(98.0, 46.0), Sense::click());
+                    let tab_w = if ja { 78.0 } else { 84.0 };
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tab_w, 46.0), Sense::click());
                     if resp.hovered() {
                         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -3269,7 +3369,1003 @@ impl TaskscopeApp {
     }
 
     // -----------------------------------------------------------------------
-    // TAB 5: ALERTS
+    // TAB 5: DIAGNOSTICS (Spike Replay, Lifecycle, Focus, Clipboard, Wake Locks)
+    // -----------------------------------------------------------------------
+    fn render_diagnostics_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
+        let ja = self.ja();
+
+        // Top Segmented Switcher for the 5 diagnostic engines
+        ui.horizontal(|ui| {
+            for (lja, len, dt) in [
+                ("負荷リプレイ", "SPIKE REPLAY", DiagSubTab::SpikeReplay),
+                ("起動・終了ログ", "LIFECYCLE", DiagSubTab::Lifecycle),
+                ("フォーカス履歴", "FOCUS", DiagSubTab::Focus),
+                ("クリップボード", "CLIPBOARD", DiagSubTab::Clipboard),
+                ("スリープ阻害", "WAKE LOCKS", DiagSubTab::WakeLocks),
+            ] {
+                if typo_switch(ui, if ja { lja } else { len }, self.diag_tab == dt, p) {
+                    self.diag_tab = dt;
+                    if dt == DiagSubTab::WakeLocks && self.wake_report.is_none() {
+                        self.wake_report = Some(query_wake_locks());
+                    }
+                }
+                ui.add_space(4.0);
+            }
+        });
+        ui.add_space(10.0);
+
+        match self.diag_tab {
+            DiagSubTab::SpikeReplay => self.render_diag_spike_replay(ui, p),
+            DiagSubTab::Lifecycle => self.render_diag_lifecycle(ui, p),
+            DiagSubTab::Focus => self.render_diag_focus(ui, p),
+            DiagSubTab::Clipboard => self.render_diag_clipboard(ui, p),
+            DiagSubTab::WakeLocks => self.render_diag_wake_locks(ui, ctx, p),
+        }
+    }
+
+    fn render_diag_spike_replay(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ja = self.ja();
+        let frames: Vec<_> = self
+            .shared
+            .lock()
+            .map(|s| s.spike_frames.iter().cloned().collect())
+            .unwrap_or_default();
+
+        if frames.is_empty() {
+            adaptive_section_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(if ja {
+                        "履歴データを収集中です... 数秒お待ちください。"
+                    } else {
+                        "Collecting timeline frames..."
+                    })
+                    .size(12.0)
+                    .color(p.ink_dim),
+                );
+            });
+            return;
+        }
+
+        let peak_idx = frames
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| {
+                a.total_cpu
+                    .partial_cmp(&b.total_cpu)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(frames.len() - 1);
+
+        let sel_idx = self
+            .selected_spike_idx
+            .map(|i| i.min(frames.len() - 1))
+            .unwrap_or(frames.len() - 1);
+
+        ui.horizontal(|ui| {
+            section_heading(
+                ui,
+                "SPIKE REPLAY",
+                if ja {
+                    "過去タイムラインから負荷スパイク時の上位プロセスを再生"
+                } else {
+                    "Scrub timeline to inspect top processes at any spike"
+                },
+                p,
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_btn(ui, if ja { "最新へ" } else { "LIVE" }, self.selected_spike_idx.is_none(), p) {
+                    self.selected_spike_idx = None;
+                }
+                if action_btn(
+                    ui,
+                    &if ja {
+                        format!("最大ピークへ ({:.1}%)", frames[peak_idx].total_cpu)
+                    } else {
+                        format!("JUMP PEAK ({:.1}%)", frames[peak_idx].total_cpu)
+                    },
+                    false,
+                    p,
+                ) {
+                    self.selected_spike_idx = Some(peak_idx);
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        // Interactive Timeline Scrubber Card
+        adaptive_section_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let chart_w = ui.available_width();
+            let chart_h = 112.0_f32;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(chart_w, chart_h), Sense::click_and_drag());
+            let pt = ui.painter();
+            pt.rect(
+                rect.shrink(0.5),
+                Rounding::same(p.radius),
+                p.well,
+                Stroke::new(1.0_f32, p.hairline),
+            );
+
+            // Grid lines (25% / 50% / 75%)
+            for frac in [0.25_f32, 0.5, 0.75] {
+                let y = rect.max.y - rect.height() * frac;
+                pt.line_segment(
+                    [Pos2::new(rect.min.x + 1.0, y), Pos2::new(rect.max.x - 1.0, y)],
+                    Stroke::new(0.7_f32, with_alpha(p.hairline, 110)),
+                );
+            }
+
+            let n = frames.len();
+            let inner_l = rect.min.x + 6.0;
+            let inner_w = (rect.width() - 12.0).max(20.0);
+            let bar_step = inner_w / n.max(1) as f32;
+            let bar_w = (bar_step - 1.5).max(2.0);
+
+            if resp.clicked() || resp.dragged() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let rel = ((pos.x - inner_l) / inner_w).clamp(0.0, 0.9999);
+                    let idx = (rel * n as f32) as usize;
+                    self.selected_spike_idx = Some(idx.min(n - 1));
+                }
+            }
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+
+            let cur_sel = self
+                .selected_spike_idx
+                .map(|i| i.min(n - 1))
+                .unwrap_or(n - 1);
+
+            for (i, fr) in frames.iter().enumerate() {
+                let x = inner_l + i as f32 * bar_step;
+                let h = ((fr.total_cpu / 100.0).clamp(0.02, 1.0)) * (rect.height() - 16.0);
+                let brect = Rect::from_min_max(
+                    Pos2::new(x, rect.max.y - 4.0 - h),
+                    Pos2::new((x + bar_w).min(rect.max.x - 4.0), rect.max.y - 4.0),
+                );
+                let col = if i == cur_sel {
+                    p.accent
+                } else if i == peak_idx {
+                    p.warn
+                } else if fr.total_cpu >= 60.0 {
+                    with_alpha(p.danger, 190)
+                } else {
+                    with_alpha(p.ink_mid, 145)
+                };
+                pt.rect_filled(brect, Rounding::same(if p.is_fluent { 1.5 } else { 0.0 }), col);
+            }
+
+            // Selected time cursor marker
+            let sel_x = inner_l + (cur_sel as f32 + 0.5) * bar_step;
+            pt.line_segment(
+                [Pos2::new(sel_x, rect.min.y + 2.0), Pos2::new(sel_x, rect.max.y - 2.0)],
+                Stroke::new(1.2_f32, p.accent),
+            );
+
+            ui.add_space(6.0);
+            let f = &frames[cur_sel];
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if ja {
+                        format!(
+                            "選択時刻 {}  ·  CPU {:.1}%  ·  メモリ {:.1}%  ·  ディスク {}",
+                            f.timestamp.format("%H:%M:%S"),
+                            f.total_cpu,
+                            f.total_ram_pct,
+                            format_rate_kbs(f.total_disk_kbs)
+                        )
+                    } else {
+                        format!(
+                            "FRAME {}  ·  CPU {:.1}%  ·  RAM {:.1}%  ·  DISK {}",
+                            f.timestamp.format("%H:%M:%S"),
+                            f.total_cpu,
+                            f.total_ram_pct,
+                            format_rate_kbs(f.total_disk_kbs)
+                        )
+                    })
+                    .monospace()
+                    .size(11.0)
+                    .color(p.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for (lja, len, sm) in [
+                        ("ディスク上位", "TOP DISK", SpikeMetric::Disk),
+                        ("メモリ上位", "TOP RAM", SpikeMetric::Memory),
+                        ("CPU 上位", "TOP CPU", SpikeMetric::Cpu),
+                    ] {
+                        if typo_switch(ui, if ja { lja } else { len }, self.spike_metric == sm, p) {
+                            self.spike_metric = sm;
+                        }
+                    }
+                });
+            });
+        });
+
+        ui.add_space(10.0);
+
+        let f = &frames[sel_idx];
+        let samples = match self.spike_metric {
+            SpikeMetric::Cpu => &f.top_cpu,
+            SpikeMetric::Memory => &f.top_mem,
+            SpikeMetric::Disk => &f.top_disk,
+        };
+
+        let mut jump_pid: Option<u32> = None;
+        let mut open_path: Option<String> = None;
+
+        egui::Frame::none()
+            .fill(p.card)
+            .stroke(Stroke::new(1.0_f32, p.hairline))
+            .rounding(Rounding::same(p.card_radius))
+            .inner_margin(egui::Margin::same(1.0))
+            .show(ui, |ui| {
+                let w = ui.available_width();
+                let c_rank = 42.0_f32;
+                let c_pid = 72.0_f32;
+                let c_cpu = 78.0_f32;
+                let c_mem = 96.0_f32;
+                let c_disk = 96.0_f32;
+                let c_act = 128.0_f32;
+                let c_name = (w - c_rank - c_pid - c_cpu - c_mem - c_disk - c_act).max(140.0);
+
+                let inner_r = (p.card_radius - 1.0).max(0.0);
+                let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
+                let hp = ui.painter();
+                hp.rect_filled(
+                    hrect,
+                    Rounding { nw: inner_r, ne: inner_r, sw: 0.0, se: 0.0 },
+                    p.table_header,
+                );
+                hp.line_segment([hrect.left_bottom(), hrect.right_bottom()], Stroke::new(1.0_f32, p.rule_strong));
+                let hcy = hrect.center().y;
+                let hf = FontId::proportional(10.5);
+                let hx1 = hrect.min.x + c_rank;
+                let hx2 = hx1 + c_name;
+                let hx3 = hx2 + c_pid;
+                let hx4 = hx3 + c_cpu;
+                let hx5 = hx4 + c_mem;
+                let hx6 = hx5 + c_disk;
+                for &vx in &[hx1, hx2, hx3, hx4, hx5, hx6] {
+                    hp.line_segment([Pos2::new(vx, hrect.min.y + 5.0), Pos2::new(vx, hrect.max.y - 5.0)], Stroke::new(1.0_f32, p.hairline));
+                }
+                hp.text(Pos2::new(hrect.min.x + 12.0, hcy), Align2::LEFT_CENTER, "#", hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx1 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "プロセス名" } else { "PROCESS" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx3 - 8.0, hcy), Align2::RIGHT_CENTER, "PID", hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx4 - 8.0, hcy), Align2::RIGHT_CENTER, "CPU", hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx5 - 8.0, hcy), Align2::RIGHT_CENTER, if ja { "メモリ" } else { "MEMORY" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx6 - 8.0, hcy), Align2::RIGHT_CENTER, if ja { "ディスク" } else { "DISK" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx6 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "操作" } else { "ACTIONS" }, hf, p.ink_dim);
+
+                let row_h = 34.0_f32;
+                let vdiv = with_alpha(p.hairline, 110);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (idx, s) in samples.iter().enumerate() {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+                    let x0 = rect.min.x;
+                    let x1 = x0 + c_rank;
+                    let x2 = x1 + c_name;
+                    let x3 = x2 + c_pid;
+                    let x4 = x3 + c_cpu;
+                    let x5 = x4 + c_mem;
+                    let x6 = x5 + c_disk;
+                    let cy = rect.center().y;
+
+                    let pt = ui.painter();
+                    if idx % 2 == 1 {
+                        pt.rect_filled(rect, Rounding::ZERO, p.row_alt);
+                    }
+                    for &vx in &[x1, x2, x3, x4, x5, x6] {
+                        pt.line_segment([Pos2::new(vx, rect.min.y), Pos2::new(vx, rect.max.y)], Stroke::new(0.8_f32, vdiv));
+                    }
+                    pt.text(Pos2::new(x0 + 12.0, cy), Align2::LEFT_CENTER, format!("{}", idx + 1), FontId::monospace(10.5), if idx == 0 { p.accent } else { p.ink_dim });
+                    pt.with_clip_rect(Rect::from_min_max(Pos2::new(x1 + 10.0, rect.min.y), Pos2::new(x2 - 8.0, rect.max.y)))
+                        .text(Pos2::new(x1 + 10.0, cy), Align2::LEFT_CENTER, &s.name, FontId::proportional(12.0), p.ink);
+                    pt.text(Pos2::new(x3 - 8.0, cy), Align2::RIGHT_CENTER, s.pid.to_string(), FontId::monospace(10.0), p.ink_dim);
+                    pt.text(Pos2::new(x4 - 8.0, cy), Align2::RIGHT_CENTER, format!("{:.1}%", s.cpu_pct), FontId::monospace(10.5), if s.cpu_pct >= 12.0 { p.ink } else { p.ink_mid });
+                    pt.text(Pos2::new(x5 - 8.0, cy), Align2::RIGHT_CENTER, format!("{:.1} MB", s.memory_mb), FontId::monospace(10.5), p.ink_mid);
+                    pt.text(Pos2::new(x6 - 8.0, cy), Align2::RIGHT_CENTER, format_rate_kbs(s.disk_kbs), FontId::monospace(10.0), p.ink_dim);
+                    pt.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(0.8_f32, vdiv));
+
+                    let act_rect = Rect::from_min_max(Pos2::new(x6 + 8.0, rect.min.y), Pos2::new(rect.max.x - 8.0, rect.max.y));
+                    let mut act_ui = ui.new_child(egui::UiBuilder::new().max_rect(act_rect).layout(Layout::left_to_right(Align::Center)));
+                    act_ui.spacing_mut().item_spacing.x = 6.0;
+                    if compact_btn(&mut act_ui, if ja { "表示" } else { "VIEW" }, p) {
+                        jump_pid = Some(s.pid);
+                    }
+                    if compact_btn(&mut act_ui, if ja { "場所" } else { "DIR" }, p) {
+                        open_path = Some(s.exe_path.clone());
+                    }
+                }
+            });
+
+        if let Some(pid) = jump_pid {
+            self.selected_pid = Some(pid);
+            self.tab = ActiveTab::Processes;
+        }
+        if let Some(path) = open_path {
+            if let Err(e) = open_file_location(&path) {
+                self.notify(e);
+            }
+        }
+    }
+
+    fn render_diag_lifecycle(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ja = self.ja();
+        let events: Vec<_> = self
+            .shared
+            .lock()
+            .map(|s| s.lifecycle_events.iter().cloned().collect())
+            .unwrap_or_default();
+
+        let q = self.diag_query.trim().to_lowercase();
+        let filtered: Vec<_> = events
+            .iter()
+            .filter(|ev| {
+                let ok_f = match self.lifecycle_filter {
+                    LifecycleFilter::All => true,
+                    LifecycleFilter::Brief => ev.is_brief,
+                    LifecycleFilter::Spawn => ev.kind == LifecycleKind::Spawn,
+                    LifecycleFilter::Exit => ev.kind == LifecycleKind::Exit,
+                };
+                if !ok_f {
+                    return false;
+                }
+                q.is_empty()
+                    || ev.name.to_lowercase().contains(&q)
+                    || ev.parent_name.to_lowercase().contains(&q)
+                    || ev.exe_path.to_lowercase().contains(&q)
+            })
+            .collect();
+
+        ui.horizontal(|ui| {
+            for (lja, len, lf) in [
+                ("すべて", "ALL", LifecycleFilter::All),
+                ("短命 (<5秒)", "BRIEF", LifecycleFilter::Brief),
+                ("起動", "SPAWN", LifecycleFilter::Spawn),
+                ("終了", "EXIT", LifecycleFilter::Exit),
+            ] {
+                if typo_switch(ui, if ja { lja } else { len }, self.lifecycle_filter == lf, p) {
+                    self.lifecycle_filter = lf;
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_btn(ui, if ja { "ログ消去" } else { "CLEAR" }, false, p) {
+                    if let Ok(mut st) = self.shared.lock() {
+                        st.lifecycle_events.clear();
+                    }
+                }
+                ui.add(
+                    TextEdit::singleline(&mut self.diag_query)
+                        .font(FontId::proportional(11.5))
+                        .desired_width(210.0)
+                        .hint_text(if ja { "プロセス・親名で検索..." } else { "Filter process or parent..." }),
+                );
+                ui.label(
+                    RichText::new(format!("{} 件", filtered.len()))
+                        .monospace()
+                        .size(9.5)
+                        .color(p.ink_dim),
+                );
+            });
+        });
+        ui.add_space(8.0);
+
+        let mut jump_pid: Option<u32> = None;
+        let mut open_path: Option<String> = None;
+
+        egui::Frame::none()
+            .fill(p.card)
+            .stroke(Stroke::new(1.0_f32, p.hairline))
+            .rounding(Rounding::same(p.card_radius))
+            .inner_margin(egui::Margin::same(1.0))
+            .show(ui, |ui| {
+                let w = ui.available_width();
+                let c_time = 74.0_f32;
+                let c_kind = 86.0_f32;
+                let c_pid = 64.0_f32;
+                let c_parent = 156.0_f32;
+                let c_lived = 84.0_f32;
+                let c_act = 122.0_f32;
+                let c_name = (w - c_time - c_kind - c_pid - c_parent - c_lived - c_act).max(140.0);
+
+                let inner_r = (p.card_radius - 1.0).max(0.0);
+                let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
+                let hp = ui.painter();
+                hp.rect_filled(hrect, Rounding { nw: inner_r, ne: inner_r, sw: 0.0, se: 0.0 }, p.table_header);
+                hp.line_segment([hrect.left_bottom(), hrect.right_bottom()], Stroke::new(1.0_f32, p.rule_strong));
+                let hcy = hrect.center().y;
+                let hf = FontId::proportional(10.5);
+                let hx1 = hrect.min.x + c_time;
+                let hx2 = hx1 + c_kind;
+                let hx3 = hx2 + c_name;
+                let hx4 = hx3 + c_pid;
+                let hx5 = hx4 + c_parent;
+                let hx6 = hx5 + c_lived;
+                for &vx in &[hx1, hx2, hx3, hx4, hx5, hx6] {
+                    hp.line_segment([Pos2::new(vx, hrect.min.y + 5.0), Pos2::new(vx, hrect.max.y - 5.0)], Stroke::new(1.0_f32, p.hairline));
+                }
+                hp.text(Pos2::new(hrect.min.x + 10.0, hcy), Align2::LEFT_CENTER, if ja { "時刻" } else { "TIME" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx1 + 8.0, hcy), Align2::LEFT_CENTER, if ja { "種別" } else { "EVENT" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx2 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "プロセス名" } else { "PROCESS" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx4 - 8.0, hcy), Align2::RIGHT_CENTER, "PID", hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx4 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "親プロセス" } else { "PARENT" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx6 - 8.0, hcy), Align2::RIGHT_CENTER, if ja { "生存時間" } else { "LIVED" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx6 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "操作" } else { "ACTIONS" }, hf, p.ink_dim);
+
+                if filtered.is_empty() {
+                    ui.add_space(24.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(14.0);
+                        ui.label(
+                            RichText::new(if ja {
+                                "プロセスの起動・終了イベントをリアルタイム監視しています（一瞬だけ出て消える cmd 等も自動記録されます）。"
+                            } else {
+                                "Watching process spawns and exits in real time (brief flashes are automatically tagged)."
+                            })
+                            .size(11.5)
+                            .color(p.ink_dim),
+                        );
+                    });
+                    ui.add_space(24.0);
+                    return;
+                }
+
+                let row_h = 32.0_f32;
+                let vdiv = with_alpha(p.hairline, 110);
+                let masked = self.store.settings.privacy_mask;
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_h, filtered.len(), |ui, range| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for idx in range {
+                            let ev = filtered[idx];
+                            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+                            let x0 = rect.min.x;
+                            let x1 = x0 + c_time;
+                            let x2 = x1 + c_kind;
+                            let x3 = x2 + c_name;
+                            let x4 = x3 + c_pid;
+                            let x5 = x4 + c_parent;
+                            let x6 = x5 + c_lived;
+                            let cy = rect.center().y;
+
+                            let info_resp = ui.interact(
+                                Rect::from_min_max(rect.min, Pos2::new(x6, rect.max.y)),
+                                ui.id().with(("lc_row", idx)),
+                                Sense::hover(),
+                            );
+
+                            let pt = ui.painter();
+                            if info_resp.hovered() {
+                                pt.rect_filled(rect, Rounding::ZERO, p.hover);
+                            } else if idx % 2 == 1 {
+                                pt.rect_filled(rect, Rounding::ZERO, p.row_alt);
+                            }
+                            for &vx in &[x1, x2, x3, x4, x5, x6] {
+                                pt.line_segment([Pos2::new(vx, rect.min.y), Pos2::new(vx, rect.max.y)], Stroke::new(0.8_f32, vdiv));
+                            }
+
+                            let (kind_lbl, kind_col) = match (ev.kind, ev.is_brief) {
+                                (LifecycleKind::Spawn, _) => (if ja { "● 起動" } else { "● SPAWN" }, p.accent),
+                                (LifecycleKind::Exit, true) => (if ja { "◆ 短命終了" } else { "◆ BRIEF" }, p.warn),
+                                (LifecycleKind::Exit, false) => (if ja { "○ 終了" } else { "○ EXIT" }, p.ink_dim),
+                            };
+                            pt.text(Pos2::new(x0 + 10.0, cy), Align2::LEFT_CENTER, ev.timestamp.format("%H:%M:%S").to_string(), FontId::monospace(10.0), p.ink_dim);
+                            pt.text(Pos2::new(x1 + 8.0, cy), Align2::LEFT_CENTER, kind_lbl, FontId::proportional(10.5), kind_col);
+                            pt.with_clip_rect(Rect::from_min_max(Pos2::new(x2 + 10.0, rect.min.y), Pos2::new(x3 - 6.0, rect.max.y)))
+                                .text(Pos2::new(x2 + 10.0, cy), Align2::LEFT_CENTER, &ev.name, FontId::proportional(11.5), p.ink);
+                            pt.text(Pos2::new(x4 - 8.0, cy), Align2::RIGHT_CENTER, ev.pid.to_string(), FontId::monospace(10.0), p.ink_dim);
+                            pt.with_clip_rect(Rect::from_min_max(Pos2::new(x4 + 10.0, rect.min.y), Pos2::new(x5 - 6.0, rect.max.y)))
+                                .text(Pos2::new(x4 + 10.0, cy), Align2::LEFT_CENTER, &ev.parent_name, FontId::proportional(11.0), p.ink_mid);
+                            let lived_str = match ev.lived_ms {
+                                Some(ms) if ms < 1000 => format!("{} ms", ms),
+                                Some(ms) => format!("{:.1} s", ms as f64 / 1000.0),
+                                None => "—".into(),
+                            };
+                            pt.text(Pos2::new(x6 - 8.0, cy), Align2::RIGHT_CENTER, lived_str, FontId::monospace(10.0), if ev.is_brief { p.warn } else { p.ink_dim });
+                            pt.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(0.8_f32, vdiv));
+
+                            let act_rect = Rect::from_min_max(Pos2::new(x6 + 6.0, rect.min.y), Pos2::new(rect.max.x - 6.0, rect.max.y));
+                            let mut act_ui = ui.new_child(egui::UiBuilder::new().max_rect(act_rect).layout(Layout::left_to_right(Align::Center)));
+                            act_ui.spacing_mut().item_spacing.x = 5.0;
+                            if compact_btn(&mut act_ui, if ja { "表示" } else { "VIEW" }, p) {
+                                jump_pid = Some(ev.pid);
+                            }
+                            if compact_btn(&mut act_ui, if ja { "場所" } else { "DIR" }, p) {
+                                open_path = Some(ev.exe_path.clone());
+                            }
+
+                            let tip = format!("{} (PPID {})\n{}", ev.name, ev.ppid, mask_path(&ev.exe_path, masked));
+                            info_resp.on_hover_text(tip);
+                        }
+                    });
+            });
+
+        if let Some(pid) = jump_pid {
+            self.selected_pid = Some(pid);
+            self.tab = ActiveTab::Processes;
+        }
+        if let Some(path) = open_path {
+            if let Err(e) = open_file_location(&path) {
+                self.notify(e);
+            }
+        }
+    }
+
+    fn render_diag_focus(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ja = self.ja();
+        let events: Vec<_> = self
+            .shared
+            .lock()
+            .map(|s| s.focus_events.iter().cloned().collect())
+            .unwrap_or_default();
+
+        ui.horizontal(|ui| {
+            section_heading(
+                ui,
+                "FOCUS HISTORY",
+                if ja {
+                    "アクティブウィンドウ（フォーカス）切り替わり履歴"
+                } else {
+                    "Foreground window focus change timeline"
+                },
+                p,
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_btn(ui, if ja { "ログ消去" } else { "CLEAR" }, false, p) {
+                    if let Ok(mut st) = self.shared.lock() {
+                        st.focus_events.clear();
+                    }
+                }
+                ui.label(
+                    RichText::new(format!("{} 件", events.len()))
+                        .monospace()
+                        .size(9.5)
+                        .color(p.ink_dim),
+                );
+            });
+        });
+        ui.add_space(8.0);
+
+        let mut jump_pid: Option<u32> = None;
+        let mut open_path: Option<String> = None;
+        let mut open_ctrl: Option<PickedWindowInfo> = None;
+
+        egui::Frame::none()
+            .fill(p.card)
+            .stroke(Stroke::new(1.0_f32, p.hairline))
+            .rounding(Rounding::same(p.card_radius))
+            .inner_margin(egui::Margin::same(1.0))
+            .show(ui, |ui| {
+                let w = ui.available_width();
+                let c_time = 74.0_f32;
+                let c_proc = 172.0_f32;
+                let c_pid = 64.0_f32;
+                let c_act = 172.0_f32;
+                let c_title = (w - c_time - c_proc - c_pid - c_act).max(160.0);
+
+                let inner_r = (p.card_radius - 1.0).max(0.0);
+                let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
+                let hp = ui.painter();
+                hp.rect_filled(hrect, Rounding { nw: inner_r, ne: inner_r, sw: 0.0, se: 0.0 }, p.table_header);
+                hp.line_segment([hrect.left_bottom(), hrect.right_bottom()], Stroke::new(1.0_f32, p.rule_strong));
+                let hcy = hrect.center().y;
+                let hf = FontId::proportional(10.5);
+                let hx1 = hrect.min.x + c_time;
+                let hx2 = hx1 + c_proc;
+                let hx3 = hx2 + c_pid;
+                let hx4 = hx3 + c_title;
+                for &vx in &[hx1, hx2, hx3, hx4] {
+                    hp.line_segment([Pos2::new(vx, hrect.min.y + 5.0), Pos2::new(vx, hrect.max.y - 5.0)], Stroke::new(1.0_f32, p.hairline));
+                }
+                hp.text(Pos2::new(hrect.min.x + 10.0, hcy), Align2::LEFT_CENTER, if ja { "時刻" } else { "TIME" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx1 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "プロセス名" } else { "PROCESS" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx3 - 8.0, hcy), Align2::RIGHT_CENTER, "PID", hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx3 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "ウィンドウタイトル" } else { "WINDOW TITLE" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx4 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "操作" } else { "ACTIONS" }, hf, p.ink_dim);
+
+                let row_h = 32.0_f32;
+                let vdiv = with_alpha(p.hairline, 110);
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_h, events.len(), |ui, range| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for idx in range {
+                            let ev = &events[idx];
+                            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+                            let x0 = rect.min.x;
+                            let x1 = x0 + c_time;
+                            let x2 = x1 + c_proc;
+                            let x3 = x2 + c_pid;
+                            let x4 = x3 + c_title;
+                            let cy = rect.center().y;
+
+                            let pt = ui.painter();
+                            if idx % 2 == 1 {
+                                pt.rect_filled(rect, Rounding::ZERO, p.row_alt);
+                            }
+                            for &vx in &[x1, x2, x3, x4] {
+                                pt.line_segment([Pos2::new(vx, rect.min.y), Pos2::new(vx, rect.max.y)], Stroke::new(0.8_f32, vdiv));
+                            }
+                            pt.text(Pos2::new(x0 + 10.0, cy), Align2::LEFT_CENTER, ev.timestamp.format("%H:%M:%S").to_string(), FontId::monospace(10.0), p.ink_dim);
+                            pt.with_clip_rect(Rect::from_min_max(Pos2::new(x1 + 10.0, rect.min.y), Pos2::new(x2 - 6.0, rect.max.y)))
+                                .text(Pos2::new(x1 + 10.0, cy), Align2::LEFT_CENTER, &ev.proc_name, FontId::proportional(11.5), p.ink);
+                            pt.text(Pos2::new(x3 - 8.0, cy), Align2::RIGHT_CENTER, ev.pid.to_string(), FontId::monospace(10.0), p.ink_dim);
+                            let ttl = if ev.window_title.is_empty() { "—" } else { &ev.window_title };
+                            pt.with_clip_rect(Rect::from_min_max(Pos2::new(x3 + 10.0, rect.min.y), Pos2::new(x4 - 6.0, rect.max.y)))
+                                .text(Pos2::new(x3 + 10.0, cy), Align2::LEFT_CENTER, ttl, FontId::proportional(11.0), p.ink_mid);
+                            pt.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(0.8_f32, vdiv));
+
+                            let act_rect = Rect::from_min_max(Pos2::new(x4 + 6.0, rect.min.y), Pos2::new(rect.max.x - 6.0, rect.max.y));
+                            let mut act_ui = ui.new_child(egui::UiBuilder::new().max_rect(act_rect).layout(Layout::left_to_right(Align::Center)));
+                            act_ui.spacing_mut().item_spacing.x = 5.0;
+                            if compact_btn(&mut act_ui, if ja { "表示" } else { "VIEW" }, p) {
+                                jump_pid = Some(ev.pid);
+                            }
+                            if compact_btn(&mut act_ui, if ja { "制御" } else { "CTRL" }, p) {
+                                open_ctrl = Some(PickedWindowInfo {
+                                    hwnd: ev.hwnd,
+                                    pid: ev.pid,
+                                    proc_name: ev.proc_name.clone(),
+                                    exe_path: ev.exe_path.clone(),
+                                    window_title: ev.window_title.clone(),
+                                });
+                            }
+                            if compact_btn(&mut act_ui, if ja { "場所" } else { "DIR" }, p) {
+                                open_path = Some(ev.exe_path.clone());
+                            }
+                        }
+                    });
+            });
+
+        if let Some(pid) = jump_pid {
+            self.selected_pid = Some(pid);
+            self.tab = ActiveTab::Processes;
+        }
+        if let Some(info) = open_ctrl {
+            self.open_window_control_direct(info);
+        }
+        if let Some(path) = open_path {
+            if let Err(e) = open_file_location(&path) {
+                self.notify(e);
+            }
+        }
+    }
+
+    fn render_diag_clipboard(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ja = self.ja();
+        let events: Vec<_> = self
+            .shared
+            .lock()
+            .map(|s| s.clipboard_events.iter().cloned().collect())
+            .unwrap_or_default();
+
+        ui.horizontal(|ui| {
+            section_heading(
+                ui,
+                "CLIPBOARD WATCH",
+                if ja {
+                    "クリップボード更新元の監視ログ（中身は保存せずプロセスのみ記録）"
+                } else {
+                    "Clipboard owner audit log (tracks writing process only)"
+                },
+                p,
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_btn(ui, if ja { "ログ消去" } else { "CLEAR" }, false, p) {
+                    if let Ok(mut st) = self.shared.lock() {
+                        st.clipboard_events.clear();
+                    }
+                }
+                ui.label(
+                    RichText::new(format!("{} 件", events.len()))
+                        .monospace()
+                        .size(9.5)
+                        .color(p.ink_dim),
+                );
+            });
+        });
+        ui.add_space(8.0);
+
+        let mut jump_pid: Option<u32> = None;
+        let mut open_path: Option<String> = None;
+        let masked = self.store.settings.privacy_mask;
+
+        egui::Frame::none()
+            .fill(p.card)
+            .stroke(Stroke::new(1.0_f32, p.hairline))
+            .rounding(Rounding::same(p.card_radius))
+            .inner_margin(egui::Margin::same(1.0))
+            .show(ui, |ui| {
+                let w = ui.available_width();
+                let c_time = 74.0_f32;
+                let c_fmt = 84.0_f32;
+                let c_proc = 164.0_f32;
+                let c_pid = 64.0_f32;
+                let c_src = 84.0_f32;
+                let c_act = 122.0_f32;
+                let c_path = (w - c_time - c_fmt - c_proc - c_pid - c_src - c_act).max(140.0);
+
+                let inner_r = (p.card_radius - 1.0).max(0.0);
+                let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
+                let hp = ui.painter();
+                hp.rect_filled(hrect, Rounding { nw: inner_r, ne: inner_r, sw: 0.0, se: 0.0 }, p.table_header);
+                hp.line_segment([hrect.left_bottom(), hrect.right_bottom()], Stroke::new(1.0_f32, p.rule_strong));
+                let hcy = hrect.center().y;
+                let hf = FontId::proportional(10.5);
+                let hx1 = hrect.min.x + c_time;
+                let hx2 = hx1 + c_fmt;
+                let hx3 = hx2 + c_proc;
+                let hx4 = hx3 + c_pid;
+                let hx5 = hx4 + c_src;
+                let hx6 = hx5 + c_path;
+                for &vx in &[hx1, hx2, hx3, hx4, hx5, hx6] {
+                    hp.line_segment([Pos2::new(vx, hrect.min.y + 5.0), Pos2::new(vx, hrect.max.y - 5.0)], Stroke::new(1.0_f32, p.hairline));
+                }
+                hp.text(Pos2::new(hrect.min.x + 10.0, hcy), Align2::LEFT_CENTER, if ja { "時刻" } else { "TIME" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx1 + 8.0, hcy), Align2::LEFT_CENTER, if ja { "形式" } else { "FORMAT" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx2 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "プロセス名" } else { "PROCESS" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx4 - 8.0, hcy), Align2::RIGHT_CENTER, "PID", hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx4 + 8.0, hcy), Align2::LEFT_CENTER, if ja { "判定" } else { "DETECT" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx5 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "実行ファイル" } else { "EXECUTABLE" }, hf.clone(), p.ink_dim);
+                hp.text(Pos2::new(hx6 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "操作" } else { "ACTIONS" }, hf, p.ink_dim);
+
+                if events.is_empty() {
+                    ui.add_space(24.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(14.0);
+                        ui.label(
+                            RichText::new(if ja {
+                                "クリップボードの変更を待機しています。別アプリでコピーすると、書き換えたプロセスがここに記録されます。"
+                            } else {
+                                "Waiting for clipboard updates. Copy anything in any app to see its owning process here."
+                            })
+                            .size(11.5)
+                            .color(p.ink_dim),
+                        );
+                    });
+                    ui.add_space(24.0);
+                    return;
+                }
+
+                let row_h = 32.0_f32;
+                let vdiv = with_alpha(p.hairline, 110);
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_h, events.len(), |ui, range| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for idx in range {
+                            let ev = &events[idx];
+                            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+                            let x0 = rect.min.x;
+                            let x1 = x0 + c_time;
+                            let x2 = x1 + c_fmt;
+                            let x3 = x2 + c_proc;
+                            let x4 = x3 + c_pid;
+                            let x5 = x4 + c_src;
+                            let x6 = x5 + c_path;
+                            let cy = rect.center().y;
+
+                            let pt = ui.painter();
+                            if idx % 2 == 1 {
+                                pt.rect_filled(rect, Rounding::ZERO, p.row_alt);
+                            }
+                            for &vx in &[x1, x2, x3, x4, x5, x6] {
+                                pt.line_segment([Pos2::new(vx, rect.min.y), Pos2::new(vx, rect.max.y)], Stroke::new(0.8_f32, vdiv));
+                            }
+                            let fmt_disp = match ev.format_kind.as_str() {
+                                "TEXT" => if ja { "テキスト" } else { "TEXT" },
+                                "IMAGE" => if ja { "画像" } else { "IMAGE" },
+                                "FILES" => if ja { "ファイル" } else { "FILES" },
+                                _ => if ja { "データ" } else { "DATA" },
+                            };
+                            let det_disp = if ev.inferred {
+                                if ja { "前面推定" } else { "Inferred" }
+                            } else if ja {
+                                "直接取得"
+                            } else {
+                                "Direct"
+                            };
+                            pt.text(Pos2::new(x0 + 10.0, cy), Align2::LEFT_CENTER, ev.timestamp.format("%H:%M:%S").to_string(), FontId::monospace(10.0), p.ink_dim);
+                            pt.text(Pos2::new(x1 + 8.0, cy), Align2::LEFT_CENTER, fmt_disp, FontId::proportional(10.5), p.accent);
+                            pt.with_clip_rect(Rect::from_min_max(Pos2::new(x2 + 10.0, rect.min.y), Pos2::new(x3 - 6.0, rect.max.y)))
+                                .text(Pos2::new(x2 + 10.0, cy), Align2::LEFT_CENTER, &ev.proc_name, FontId::proportional(11.5), p.ink);
+                            pt.text(Pos2::new(x4 - 8.0, cy), Align2::RIGHT_CENTER, if ev.pid == 0 { "—".into() } else { ev.pid.to_string() }, FontId::monospace(10.0), p.ink_dim);
+                            pt.text(Pos2::new(x4 + 8.0, cy), Align2::LEFT_CENTER, det_disp, FontId::proportional(10.0), p.ink_dim);
+                            let exe_disp = mask_path(&ev.exe_path, masked);
+                            pt.with_clip_rect(Rect::from_min_max(Pos2::new(x5 + 10.0, rect.min.y), Pos2::new(x6 - 6.0, rect.max.y)))
+                                .text(Pos2::new(x5 + 10.0, cy), Align2::LEFT_CENTER, &exe_disp, FontId::monospace(10.0), p.ink_mid);
+                            pt.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(0.8_f32, vdiv));
+
+                            let act_rect = Rect::from_min_max(Pos2::new(x6 + 6.0, rect.min.y), Pos2::new(rect.max.x - 6.0, rect.max.y));
+                            let mut act_ui = ui.new_child(egui::UiBuilder::new().max_rect(act_rect).layout(Layout::left_to_right(Align::Center)));
+                            act_ui.spacing_mut().item_spacing.x = 5.0;
+                            if ev.pid != 0 && compact_btn(&mut act_ui, if ja { "表示" } else { "VIEW" }, p) {
+                                jump_pid = Some(ev.pid);
+                            }
+                            if compact_btn(&mut act_ui, if ja { "場所" } else { "DIR" }, p) {
+                                open_path = Some(ev.exe_path.clone());
+                            }
+                        }
+                    });
+            });
+
+        if let Some(pid) = jump_pid {
+            self.selected_pid = Some(pid);
+            self.tab = ActiveTab::Processes;
+        }
+        if let Some(path) = open_path {
+            if let Err(e) = open_file_location(&path) {
+                self.notify(e);
+            }
+        }
+    }
+
+    fn render_diag_wake_locks(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
+        let ja = self.ja();
+        if self.wake_report.is_none() {
+            self.wake_report = Some(query_wake_locks());
+        }
+
+        let mut do_rescan = false;
+        let mut do_elevate = false;
+
+        ui.horizontal(|ui| {
+            section_heading(
+                ui,
+                "WAKE LOCKS",
+                if ja {
+                    "スリープ・画面消灯を阻害している電源リクエスト診断"
+                } else {
+                    "Active power requests preventing sleep or display off"
+                },
+                p,
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_btn(ui, if ja { "再診断" } else { "RESCAN" }, true, p) {
+                    do_rescan = true;
+                }
+                if let Some(rep) = &self.wake_report {
+                    ui.label(
+                        RichText::new(format!("{}", rep.checked_at.format("%H:%M:%S")))
+                            .monospace()
+                            .size(9.5)
+                            .color(p.ink_dim),
+                    );
+                }
+            });
+        });
+        ui.add_space(10.0);
+
+        if let Some(rep) = &self.wake_report {
+            if rep.requires_admin {
+                adaptive_section_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(if ja {
+                            "Windows の電源リクエスト一覧（powercfg /requests）を取得するには管理者権限が必要です。"
+                        } else {
+                            "Administrator privileges are required to query Windows power requests (powercfg /requests)."
+                        })
+                        .size(12.5)
+                        .color(p.ink),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(if ja {
+                            "下のボタンから管理者として TASKSCOPE を再起動すると、スリープ阻害診断やシステム項目の制御もそのまま利用できます。"
+                        } else {
+                            "Relaunch TASKSCOPE as Administrator to inspect wake locks and manage system-level items."
+                        })
+                        .size(11.0)
+                        .color(p.ink_mid),
+                    );
+                    ui.add_space(12.0);
+                    if action_btn(ui, if ja { "管理者として再起動 (UAC)" } else { "RELAUNCH AS ADMIN (UAC)" }, true, p) {
+                        do_elevate = true;
+                    }
+                });
+            } else if let Some(note) = &rep.raw_note {
+                adaptive_section_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(note).size(12.0).color(p.danger));
+                });
+            } else if rep.items.is_empty() {
+                adaptive_section_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add_space(18.0);
+                    ui.label(
+                        RichText::new(if ja {
+                            "現在、スリープや画面消灯を妨げているプロセス・ドライバはありません。"
+                        } else {
+                            "No processes or drivers are currently blocking sleep or display timeout."
+                        })
+                        .size(12.5)
+                        .color(p.ink),
+                    );
+                    ui.add_space(18.0);
+                });
+            } else {
+                egui::Frame::none()
+                    .fill(p.card)
+                    .stroke(Stroke::new(1.0_f32, p.hairline))
+                    .rounding(Rounding::same(p.card_radius))
+                    .inner_margin(egui::Margin::same(1.0))
+                    .show(ui, |ui| {
+                        let w = ui.available_width();
+                        let c_cat = 128.0_f32;
+                        let c_kind = 104.0_f32;
+                        let c_src = (w * 0.36).clamp(180.0, 340.0);
+                        let c_reason = (w - c_cat - c_kind - c_src).max(160.0);
+
+                        let inner_r = (p.card_radius - 1.0).max(0.0);
+                        let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
+                        let hp = ui.painter();
+                        hp.rect_filled(hrect, Rounding { nw: inner_r, ne: inner_r, sw: 0.0, se: 0.0 }, p.table_header);
+                        hp.line_segment([hrect.left_bottom(), hrect.right_bottom()], Stroke::new(1.0_f32, p.rule_strong));
+                        let hcy = hrect.center().y;
+                        let hf = FontId::proportional(10.5);
+                        let hx1 = hrect.min.x + c_cat;
+                        let hx2 = hx1 + c_kind;
+                        let hx3 = hx2 + c_src;
+                        for &vx in &[hx1, hx2, hx3] {
+                            hp.line_segment([Pos2::new(vx, hrect.min.y + 5.0), Pos2::new(vx, hrect.max.y - 5.0)], Stroke::new(1.0_f32, p.hairline));
+                        }
+                        hp.text(Pos2::new(hrect.min.x + 10.0, hcy), Align2::LEFT_CENTER, if ja { "カテゴリ" } else { "CATEGORY" }, hf.clone(), p.ink_dim);
+                        hp.text(Pos2::new(hx1 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "種別" } else { "TYPE" }, hf.clone(), p.ink_dim);
+                        hp.text(Pos2::new(hx2 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "発生元" } else { "SOURCE" }, hf.clone(), p.ink_dim);
+                        hp.text(Pos2::new(hx3 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "理由" } else { "REASON" }, hf, p.ink_dim);
+
+                        let row_h = 34.0_f32;
+                        let vdiv = with_alpha(p.hairline, 110);
+                        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for (idx, it) in rep.items.iter().enumerate() {
+                                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+                                let x0 = rect.min.x;
+                                let x1 = x0 + c_cat;
+                                let x2 = x1 + c_kind;
+                                let x3 = x2 + c_src;
+                                let cy = rect.center().y;
+                                let pt = ui.painter();
+                                if idx % 2 == 1 {
+                                    pt.rect_filled(rect, Rounding::ZERO, p.row_alt);
+                                }
+                                for &vx in &[x1, x2, x3] {
+                                    pt.line_segment([Pos2::new(vx, rect.min.y), Pos2::new(vx, rect.max.y)], Stroke::new(0.8_f32, vdiv));
+                                }
+                                let cat_loc = localize_wake_category(&it.category, ja);
+                                pt.text(Pos2::new(x0 + 10.0, cy), Align2::LEFT_CENTER, cat_loc, FontId::proportional(11.0), p.warn);
+                                pt.text(Pos2::new(x1 + 10.0, cy), Align2::LEFT_CENTER, &it.kind, FontId::monospace(10.0), p.ink_dim);
+                                pt.with_clip_rect(Rect::from_min_max(Pos2::new(x2 + 10.0, rect.min.y), Pos2::new(x3 - 6.0, rect.max.y)))
+                                    .text(Pos2::new(x2 + 10.0, cy), Align2::LEFT_CENTER, &it.source, FontId::monospace(10.5), p.ink);
+                                let rsn = if it.reason.is_empty() { "—" } else { &it.reason };
+                                pt.with_clip_rect(Rect::from_min_max(Pos2::new(x3 + 10.0, rect.min.y), Pos2::new(x3 + c_reason - 8.0, rect.max.y)))
+                                    .text(Pos2::new(x3 + 10.0, cy), Align2::LEFT_CENTER, rsn, FontId::proportional(11.0), p.ink_mid);
+                                pt.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(0.8_f32, vdiv));
+                            }
+                        });
+                    });
+            }
+        }
+
+        if do_rescan {
+            self.wake_report = Some(query_wake_locks());
+            self.notify(if ja { "スリープ阻害を再診断しました" } else { "WAKE LOCKS UPDATED" });
+        }
+        if do_elevate {
+            match relaunch_as_admin() {
+                Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                Err(e) => self.notify(e),
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // TAB 6: ALERTS
     // -----------------------------------------------------------------------
     fn render_alerts_view(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ja = self.ja();
@@ -3728,13 +4824,23 @@ impl TaskscopeApp {
                 }
             });
 
-        let modal_w = 540.0_f32.min(screen.width() - 48.0);
+        let modal_w = 570.0_f32.min(screen.width() - 48.0);
         let mut restart_delay: Option<u64> = None;
         let mut do_cancel = false;
         let mut do_open_path: Option<String> = None;
         let mut do_copy_path: Option<String> = None;
         let mut do_jump_pid: Option<u32> = None;
         let mut do_kill: Option<(u32, String)> = None;
+        let mut do_win_topmost: Option<(PickedWindowInfo, bool)> = None;
+        let mut do_win_opacity: Option<(PickedWindowInfo, u8)> = None;
+        let mut do_win_click_through: Option<(PickedWindowInfo, bool)> = None;
+        let mut do_win_borderless: Option<(PickedWindowInfo, bool)> = None;
+        let mut do_win_reset: Option<isize> = None;
+        let mut do_win_reset_all = false;
+
+        // Clean out any closed windows from modified tracker
+        self.modified_windows.retain(|&h, _| is_window_alive(h));
+        let mod_list: Vec<ModifiedWindowEntry> = self.modified_windows.values().cloned().collect();
 
         egui::Area::new(egui::Id::new("picker_modal"))
             .order(egui::Order::Foreground)
@@ -3750,9 +4856,9 @@ impl TaskscopeApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(if ja {
-                                    "ウィンドウからプロセス元ファイルを特定"
+                                    "ウィンドウ特定・制御"
                                 } else {
-                                    "Identify window source file"
+                                    "Window inspector & control"
                                 })
                                 .size(17.0)
                                 .strong()
@@ -3836,7 +4942,7 @@ impl TaskscopeApp {
                                         RichText::new(if ja {
                                             "クリック待機中 — 調べたいウィンドウをクリックしてください"
                                         } else {
-                                            "ARMED — Click any window on screen to inspect its source file"
+                                            "ARMED — Click any window on screen to inspect & control"
                                         })
                                         .size(13.5)
                                         .strong()
@@ -3893,7 +4999,59 @@ impl TaskscopeApp {
                                     }
                                 });
 
-                                ui.add_space(14.0);
+                                // Integrated Window Control Panel
+                                if let Some(wstate) = get_window_control_state(info.hwnd) {
+                                    ui.add_space(10.0);
+                                    adaptive_section_frame(p).show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        section_heading(ui, "WINDOW CONTROL", if ja { "ウィンドウ制御" } else { "Window control" }, p);
+                                        ui.add_space(8.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if toggle_btn(ui, if ja { "常に最前面" } else { "Topmost" }, wstate.topmost, p) {
+                                                do_win_topmost = Some((info.clone(), !wstate.topmost));
+                                            }
+                                            if toggle_btn(ui, if ja { "クリックスルー" } else { "Click-through" }, wstate.click_through, p) {
+                                                do_win_click_through = Some((info.clone(), !wstate.click_through));
+                                            }
+                                            if toggle_btn(ui, if ja { "枠なし表示" } else { "Borderless" }, wstate.borderless, p) {
+                                                do_win_borderless = Some((info.clone(), !wstate.borderless));
+                                            }
+                                            if self.modified_windows.contains_key(&info.hwnd)
+                                                && action_btn(ui, if ja { "元に戻す" } else { "RESET" }, false, p)
+                                            {
+                                                do_win_reset = Some(info.hwnd);
+                                            }
+                                        });
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(if ja {
+                                                    format!("不透明度 {}%", wstate.opacity_pct)
+                                                } else {
+                                                    format!("Opacity {}%", wstate.opacity_pct)
+                                                })
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(p.ink_mid),
+                                            );
+                                            let mut op_val = wstate.opacity_pct;
+                                            let sl = ui.add(
+                                                egui::Slider::new(&mut op_val, 25..=100)
+                                                    .show_value(false),
+                                            );
+                                            if sl.changed() {
+                                                do_win_opacity = Some((info.clone(), op_val));
+                                            }
+                                            for pct in [100u8, 85, 65, 45] {
+                                                if compact_btn(ui, &format!("{}%", pct), p) {
+                                                    do_win_opacity = Some((info.clone(), pct));
+                                                }
+                                            }
+                                        });
+                                    });
+                                }
+
+                                ui.add_space(12.0);
                                 ui.horizontal_wrapped(|ui| {
                                     if action_btn(ui, if ja { "ファイルの場所を開く" } else { "OPEN LOCATION" }, true, p) {
                                         do_open_path = Some(info.exe_path.clone());
@@ -3923,8 +5081,94 @@ impl TaskscopeApp {
                                 });
                             }
                         }
+
+                        // Safety tracker: always allow restoring any modified window (prevents click-through lockout!)
+                        if !mod_list.is_empty() {
+                            ui.add_space(12.0);
+                            rule(ui, p);
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(if ja {
+                                        format!("制御中のウィンドウ ({} 件)", mod_list.len())
+                                    } else {
+                                        format!("Modified windows ({})", mod_list.len())
+                                    })
+                                    .size(10.5)
+                                    .color(p.ink_dim),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if compact_btn(ui, if ja { "すべて元に戻す" } else { "RESET ALL" }, p) {
+                                        do_win_reset_all = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for m in &mod_list {
+                                    if compact_btn(ui, &format!("↺ {}", truncate_str(&m.title, 18)), p) {
+                                        do_win_reset = Some(m.hwnd);
+                                    }
+                                }
+                            });
+                        }
                     });
             });
+
+        if let Some((info, next)) = do_win_topmost {
+            self.ensure_window_backup(&info);
+            match set_window_topmost(info.hwnd, next) {
+                Ok(()) => self.notify(if ja {
+                    if next { "常に最前面に設定しました" } else { "最前面を解除しました" }
+                } else if next { "TOPMOST ON" } else { "TOPMOST OFF" }),
+                Err(e) => self.notify(e),
+            }
+        }
+        if let Some((info, pct)) = do_win_opacity {
+            self.ensure_window_backup(&info);
+            if let Err(e) = set_window_opacity(info.hwnd, pct) {
+                self.notify(e);
+            }
+        }
+        if let Some((info, next)) = do_win_click_through {
+            self.ensure_window_backup(&info);
+            match set_window_click_through(info.hwnd, next) {
+                Ok(()) => self.notify(if ja {
+                    if next { "クリックスルーを有効にしました（この画面から復元できます）" } else { "クリックスルーを解除しました" }
+                } else if next { "CLICK-THROUGH ON" } else { "CLICK-THROUGH OFF" }),
+                Err(e) => self.notify(e),
+            }
+        }
+        if let Some((info, next)) = do_win_borderless {
+            self.ensure_window_backup(&info);
+            let orig = self
+                .modified_windows
+                .get(&info.hwnd)
+                .map(|m| m.orig_style)
+                .unwrap_or(0);
+            if let Err(e) = set_window_borderless(info.hwnd, next, orig) {
+                self.notify(e);
+            }
+        }
+        if let Some(hwnd) = do_win_reset {
+            if let Some(entry) = self.modified_windows.remove(&hwnd) {
+                match reset_window_control(entry.hwnd, entry.orig_style, entry.orig_ex_style) {
+                    Ok(()) => self.notify(if ja {
+                        format!("ウィンドウを元に戻しました · {}", entry.proc_name)
+                    } else {
+                        format!("WINDOW RESTORED · {}", entry.proc_name)
+                    }),
+                    Err(e) => self.notify(e),
+                }
+            }
+        }
+        if do_win_reset_all {
+            let all: Vec<ModifiedWindowEntry> = self.modified_windows.drain().map(|(_, v)| v).collect();
+            for entry in all {
+                let _ = reset_window_control(entry.hwnd, entry.orig_style, entry.orig_ex_style);
+            }
+            self.notify(if ja { "すべてのウィンドウを元に戻しました" } else { "ALL WINDOWS RESTORED" });
+        }
 
         if do_cancel {
             self.cancel_window_picker();
@@ -4362,6 +5606,18 @@ fn startup_status_pill(ui: &mut egui::Ui, enabled: bool, ja: bool, p: &Palette) 
     painter.rect(draw_rect, Rounding::same(p.radius), fill, Stroke::new(1.0_f32, border));
     painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
     resp.clicked()
+}
+
+fn localize_wake_category(cat: &str, ja: bool) -> &'static str {
+    match cat.to_uppercase().as_str() {
+        "DISPLAY" => if ja { "画面消灯の阻害" } else { "DISPLAY" },
+        "SYSTEM" => if ja { "スリープ阻害" } else { "SYSTEM" },
+        "AWAYMODE" => if ja { "退席モード" } else { "AWAYMODE" },
+        "EXECUTION" => if ja { "実行維持" } else { "EXECUTION" },
+        "PERFBOOST" => if ja { "性能ブースト" } else { "PERFBOOST" },
+        "ACTIVELOCKSCREEN" => if ja { "ロック画面維持" } else { "LOCKSCREEN" },
+        _ => if ja { "電源要求" } else { "POWER" },
+    }
 }
 
 fn localize_startup_source(source: &str, ja: bool) -> &'static str {

@@ -516,6 +516,7 @@ pub fn find_file_lockers(target_path: &str) -> Result<Vec<FileLockerInfo>, Strin
 // ---------------------------------------------------------------------------
 #[derive(Debug, Clone)]
 pub struct PickedWindowInfo {
+    pub hwnd: isize,
     pub pid: u32,
     pub proc_name: String,
     pub exe_path: String,
@@ -598,6 +599,7 @@ mod win_picker {
                 .unwrap_or_else(|| format!("PID {}", pid));
 
             Some(PickedWindowInfo {
+                hwnd: target,
                 pid,
                 proc_name,
                 exe_path,
@@ -617,6 +619,612 @@ pub fn is_left_mouse_down() -> bool {
 
 pub fn is_picker_cancel_down() -> bool {
     win_picker::is_cancel_down()
+}
+
+// ---------------------------------------------------------------------------
+// Native Windows Window Control (Topmost / Opacity / Click-through / Borderless)
+// ---------------------------------------------------------------------------
+#[derive(Debug, Clone, Copy)]
+pub struct WindowControlState {
+    pub topmost: bool,
+    pub opacity_pct: u8,
+    pub click_through: bool,
+    pub borderless: bool,
+    pub orig_style: i32,
+    pub orig_ex_style: i32,
+}
+
+#[cfg(windows)]
+mod win_ctrl {
+    use super::WindowControlState;
+
+    const GWL_STYLE: i32 = -16;
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_CAPTION: i32 = 0x00C0_0000;
+    const WS_THICKFRAME: i32 = 0x0004_0000;
+    const WS_EX_TOPMOST: i32 = 0x0000_0008;
+    const WS_EX_TRANSPARENT: i32 = 0x0000_0020;
+    const WS_EX_LAYERED: i32 = 0x0008_0000;
+    const HWND_TOPMOST: isize = -1;
+    const HWND_NOTOPMOST: isize = -2;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const LWA_ALPHA: u32 = 0x0002;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindow(hwnd: isize) -> i32;
+        fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+        fn SetWindowLongW(hwnd: isize, index: i32, new_long: i32) -> i32;
+        fn SetWindowPos(
+            hwnd: isize,
+            insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+        fn SetLayeredWindowAttributes(hwnd: isize, key: u32, alpha: u8, flags: u32) -> i32;
+        fn GetLayeredWindowAttributes(
+            hwnd: isize,
+            key: *mut u32,
+            alpha: *mut u8,
+            flags: *mut u32,
+        ) -> i32;
+    }
+
+    pub fn is_alive(hwnd: isize) -> bool {
+        hwnd != 0 && unsafe { IsWindow(hwnd) != 0 }
+    }
+
+    pub fn query_state(hwnd: isize) -> Option<WindowControlState> {
+        if !is_alive(hwnd) {
+            return None;
+        }
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let topmost = (ex & WS_EX_TOPMOST) != 0;
+            let click_through = (ex & WS_EX_TRANSPARENT) != 0;
+            let borderless = (style & WS_CAPTION) == 0;
+            let mut alpha: u8 = 255;
+            let mut flags: u32 = 0;
+            let opacity_pct = if (ex & WS_EX_LAYERED) != 0
+                && GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut alpha, &mut flags) != 0
+                && (flags & LWA_ALPHA) != 0
+            {
+                ((alpha as f32 / 255.0) * 100.0).round().clamp(20.0, 100.0) as u8
+            } else {
+                100
+            };
+            Some(WindowControlState {
+                topmost,
+                opacity_pct,
+                click_through,
+                borderless,
+                orig_style: style,
+                orig_ex_style: ex,
+            })
+        }
+    }
+
+    pub fn set_topmost(hwnd: isize, enabled: bool) -> Result<(), String> {
+        if !is_alive(hwnd) {
+            return Err("対象ウィンドウは既に閉じられています".into());
+        }
+        let ok = unsafe {
+            SetWindowPos(
+                hwnd,
+                if enabled { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err("最前面の変更に失敗しました（管理者権限が必要な場合があります）".into())
+        }
+    }
+
+    pub fn set_opacity(hwnd: isize, pct: u8) -> Result<(), String> {
+        if !is_alive(hwnd) {
+            return Err("対象ウィンドウは既に閉じられています".into());
+        }
+        let clamped = pct.clamp(25, 100);
+        let alpha = ((clamped as f32 / 100.0) * 255.0).round() as u8;
+        unsafe {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            if (ex & WS_EX_LAYERED) == 0 {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+            }
+            let ok = SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+            if ok != 0 {
+                Ok(())
+            } else {
+                Err("不透明度の変更に失敗しました".into())
+            }
+        }
+    }
+
+    pub fn set_click_through(hwnd: isize, enabled: bool) -> Result<(), String> {
+        if !is_alive(hwnd) {
+            return Err("対象ウィンドウは既に閉じられています".into());
+        }
+        unsafe {
+            let mut ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            if enabled {
+                ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+            } else {
+                ex &= !WS_EX_TRANSPARENT;
+            }
+            SetWindowLongW(hwnd, GWL_EXSTYLE, ex);
+            SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn set_borderless(hwnd: isize, borderless: bool, orig_style: i32) -> Result<(), String> {
+        if !is_alive(hwnd) {
+            return Err("対象ウィンドウは既に閉じられています".into());
+        }
+        unsafe {
+            let mut st = GetWindowLongW(hwnd, GWL_STYLE);
+            if borderless {
+                st &= !(WS_CAPTION | WS_THICKFRAME);
+            } else {
+                st |= orig_style & (WS_CAPTION | WS_THICKFRAME);
+            }
+            SetWindowLongW(hwnd, GWL_STYLE, st);
+            SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn reset(hwnd: isize, orig_style: i32, orig_ex_style: i32) -> Result<(), String> {
+        if !is_alive(hwnd) {
+            return Err("対象ウィンドウは既に閉じられています".into());
+        }
+        unsafe {
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            SetWindowLongW(hwnd, GWL_STYLE, orig_style);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, orig_ex_style);
+            SetWindowPos(
+                hwnd,
+                if (orig_ex_style & WS_EX_TOPMOST) != 0 {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        Ok(())
+    }
+}
+
+pub fn is_window_alive(hwnd: isize) -> bool {
+    win_ctrl::is_alive(hwnd)
+}
+
+pub fn get_window_control_state(hwnd: isize) -> Option<WindowControlState> {
+    win_ctrl::query_state(hwnd)
+}
+
+pub fn set_window_topmost(hwnd: isize, enabled: bool) -> Result<(), String> {
+    win_ctrl::set_topmost(hwnd, enabled)
+}
+
+pub fn set_window_opacity(hwnd: isize, pct: u8) -> Result<(), String> {
+    win_ctrl::set_opacity(hwnd, pct)
+}
+
+pub fn set_window_click_through(hwnd: isize, enabled: bool) -> Result<(), String> {
+    win_ctrl::set_click_through(hwnd, enabled)
+}
+
+pub fn set_window_borderless(hwnd: isize, borderless: bool, orig_style: i32) -> Result<(), String> {
+    win_ctrl::set_borderless(hwnd, borderless, orig_style)
+}
+
+pub fn reset_window_control(hwnd: isize, orig_style: i32, orig_ex_style: i32) -> Result<(), String> {
+    win_ctrl::reset(hwnd, orig_style, orig_ex_style)
+}
+
+// ---------------------------------------------------------------------------
+// UAC Elevation Helper (ShellExecuteW "runas")
+// ---------------------------------------------------------------------------
+pub fn relaunch_as_admin() -> Result<(), String> {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            operation: *const u16,
+            file: *const u16,
+            params: *const u16,
+            dir: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let op: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = exe
+        .display()
+        .to_string()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            0,
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if rc > 32 {
+        Ok(())
+    } else {
+        Err("管理者としての起動がキャンセルまたは拒否されました".into())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wake Locks / Sleep Blocker Diagnostics (powercfg /requests)
+// ---------------------------------------------------------------------------
+#[derive(Debug, Clone)]
+pub struct WakeLockItem {
+    pub category: String,
+    pub kind: String,
+    pub source: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct WakeLockReport {
+    pub checked_at: DateTime<Local>,
+    pub requires_admin: bool,
+    pub items: Vec<WakeLockItem>,
+    pub raw_note: Option<String>,
+}
+
+pub fn query_wake_locks() -> WakeLockReport {
+    let checked_at = Local::now();
+    let Ok(out) = Command::new("powercfg")
+        .arg("/requests")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return WakeLockReport {
+            checked_at,
+            requires_admin: false,
+            items: Vec::new(),
+            raw_note: Some("powercfg の実行に失敗しました".into()),
+        };
+    };
+
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let combined = format!("{}\n{}", stdout, stderr);
+
+    if !out.status.success()
+        || combined.contains("requires administrator")
+        || combined.contains("管理者")
+        || combined.contains("elevated")
+    {
+        return WakeLockReport {
+            checked_at,
+            requires_admin: true,
+            items: Vec::new(),
+            raw_note: None,
+        };
+    }
+
+    let mut items = Vec::new();
+    let mut cur_cat = String::new();
+    let mut lines = stdout.lines().peekable();
+    while let Some(raw_line) = lines.next() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.ends_with(':')
+            && !line.starts_with('[')
+            && line.chars().all(|c| c.is_ascii_uppercase() || c == ':' || c == ' ')
+        {
+            cur_cat = line.trim_end_matches(':').to_string();
+            continue;
+        }
+        if line.eq_ignore_ascii_case("None.") || line == "なし。" || line == "なし" {
+            continue;
+        }
+        if line.starts_with('[') && !cur_cat.is_empty() {
+            let (kind, source) = if let Some(close) = line.find(']') {
+                (
+                    line[1..close].trim().to_string(),
+                    line[close + 1..].trim().to_string(),
+                )
+            } else {
+                ("ITEM".into(), line.to_string())
+            };
+            let mut reason = String::new();
+            if let Some(&next_raw) = lines.peek() {
+                let nt = next_raw.trim();
+                if !nt.is_empty()
+                    && !nt.starts_with('[')
+                    && !(nt.ends_with(':')
+                        && nt.chars().all(|c| c.is_ascii_uppercase() || c == ':' || c == ' '))
+                {
+                    reason = nt.to_string();
+                    lines.next();
+                }
+            }
+            items.push(WakeLockItem {
+                category: cur_cat.clone(),
+                kind,
+                source,
+                reason,
+            });
+        }
+    }
+
+    WakeLockReport {
+        checked_at,
+        requires_admin: false,
+        items,
+        raw_note: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast Diagnostics Watcher (Process Spawn/Exit, Focus History, Clipboard Watch)
+// ---------------------------------------------------------------------------
+#[derive(Debug, Clone)]
+pub struct TopProcSample {
+    pub pid: u32,
+    pub name: String,
+    pub cpu_pct: f32,
+    pub memory_mb: f64,
+    pub disk_kbs: f64,
+    pub exe_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpikeFrame {
+    pub timestamp: DateTime<Local>,
+    pub total_cpu: f32,
+    pub total_ram_pct: f32,
+    pub total_disk_kbs: f64,
+    pub top_cpu: Vec<TopProcSample>,
+    pub top_mem: Vec<TopProcSample>,
+    pub top_disk: Vec<TopProcSample>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleKind {
+    Spawn,
+    Exit,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessLifecycleEvent {
+    pub timestamp: DateTime<Local>,
+    pub kind: LifecycleKind,
+    pub pid: u32,
+    pub ppid: u32,
+    pub name: String,
+    pub parent_name: String,
+    pub exe_path: String,
+    pub lived_ms: Option<u64>,
+    pub is_brief: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FocusEvent {
+    pub timestamp: DateTime<Local>,
+    pub hwnd: isize,
+    pub pid: u32,
+    pub proc_name: String,
+    pub window_title: String,
+    pub exe_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClipboardEvent {
+    pub timestamp: DateTime<Local>,
+    pub pid: u32,
+    pub proc_name: String,
+    pub exe_path: String,
+    pub format_kind: String,
+    pub inferred: bool,
+}
+
+#[cfg(windows)]
+mod win_diag {
+    use super::query_process_image_path;
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::path::Path;
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+    const CF_BITMAP: u32 = 2;
+    const CF_DIB: u32 = 8;
+    const CF_UNICODETEXT: u32 = 13;
+    const CF_HDROP: u32 = 15;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+        fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn GetClipboardSequenceNumber() -> u32;
+        fn GetClipboardOwner() -> isize;
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn GetWindowTextW(hwnd: isize, out_str: *mut u16, max_count: i32) -> i32;
+    }
+
+    /// Ultra-fast (~0.2ms) snapshot of all active (pid -> (ppid, exe_name))
+    pub fn fast_proc_map() -> HashMap<u32, (u32, String)> {
+        let mut out = HashMap::with_capacity(256);
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                return out;
+            }
+            let mut pe = ProcessEntry32W {
+                dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+                cnt_usage: 0,
+                th32_process_id: 0,
+                th32_default_heap_id: 0,
+                th32_module_id: 0,
+                cnt_threads: 0,
+                th32_parent_process_id: 0,
+                pc_pri_class_base: 0,
+                dw_flags: 0,
+                sz_exe_file: [0; 260],
+            };
+            if Process32FirstW(snap, &mut pe) != 0 {
+                loop {
+                    let len = pe.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(260);
+                    let name = String::from_utf16_lossy(&pe.sz_exe_file[..len]);
+                    out.insert(pe.th32_process_id, (pe.th32_parent_process_id, name));
+                    if Process32NextW(snap, &mut pe) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        out
+    }
+
+    pub fn foreground_window_info() -> Option<(isize, u32, String, String, String)> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd == 0 {
+                return None;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 {
+                return None;
+            }
+            let mut buf = vec![0u16; 256];
+            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            let title = if len > 0 {
+                String::from_utf16_lossy(&buf[..len as usize])
+            } else {
+                String::new()
+            };
+            let exe = query_process_image_path(pid).unwrap_or_else(|| "—".into());
+            let pname = Path::new(&exe)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty() && s != "—")
+                .unwrap_or_else(|| format!("PID {}", pid));
+            Some((hwnd, pid, pname, title, exe))
+        }
+    }
+
+    pub fn clipboard_seq() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    pub fn clipboard_owner_and_format() -> (u32, String, String, String, bool) {
+        unsafe {
+            let mut inferred = false;
+            let mut hwnd = GetClipboardOwner();
+            if hwnd == 0 {
+                hwnd = GetForegroundWindow();
+                inferred = true;
+            }
+            let mut pid: u32 = 0;
+            if hwnd != 0 {
+                GetWindowThreadProcessId(hwnd, &mut pid);
+            }
+            let exe = if pid != 0 {
+                query_process_image_path(pid).unwrap_or_else(|| "—".into())
+            } else {
+                "—".into()
+            };
+            let pname = Path::new(&exe)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty() && s != "—")
+                .unwrap_or_else(|| {
+                    if pid != 0 {
+                        format!("PID {}", pid)
+                    } else {
+                        "Unknown".into()
+                    }
+                });
+
+            let fmt = if IsClipboardFormatAvailable(CF_HDROP) != 0 {
+                "FILES"
+            } else if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 {
+                "TEXT"
+            } else if IsClipboardFormatAvailable(CF_BITMAP) != 0
+                || IsClipboardFormatAvailable(CF_DIB) != 0
+            {
+                "IMAGE"
+            } else {
+                "DATA"
+            };
+
+            (pid, pname, exe, fmt.to_string(), inferred)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1135,6 +1743,10 @@ pub struct MonitorSnapshot {
 pub struct MonitorShared {
     pub snapshot: Option<MonitorSnapshot>,
     pub history: VecDeque<SystemHistoryPoint>,
+    pub spike_frames: VecDeque<SpikeFrame>,
+    pub lifecycle_events: VecDeque<ProcessLifecycleEvent>,
+    pub focus_events: VecDeque<FocusEvent>,
+    pub clipboard_events: VecDeque<ClipboardEvent>,
     pub core_history: Vec<VecDeque<f32>>,
     pub proc_history: HashMap<u32, VecDeque<(f32, f64)>>,
     pub suspended_pids: HashMap<u32, bool>,
@@ -1169,6 +1781,10 @@ pub fn spawn_monitor_worker(
     let shared = Arc::new(Mutex::new(MonitorShared {
         snapshot: None,
         history: VecDeque::with_capacity(MAX_HISTORY + 1),
+        spike_frames: VecDeque::with_capacity(MAX_HISTORY + 1),
+        lifecycle_events: VecDeque::with_capacity(180),
+        focus_events: VecDeque::with_capacity(150),
+        clipboard_events: VecDeque::with_capacity(100),
         core_history: Vec::new(),
         proc_history: HashMap::new(),
         suspended_pids: HashMap::new(),
@@ -1179,6 +1795,140 @@ pub fn spawn_monitor_worker(
         cpu_alert_pct,
         ram_alert_pct,
     }));
+
+    // Lightweight 200ms diagnostics watcher (Spawn/Exit brief flashes, Focus History, Clipboard Watch)
+    {
+        let diag_shared = shared.clone();
+        let diag_ctx = repaint_ctx.clone();
+        thread::spawn(move || {
+            let mut known: HashMap<u32, (u32, String, String, Instant)> = HashMap::new();
+            for (pid, (ppid, name)) in win_diag::fast_proc_map() {
+                let exe = query_process_image_path(pid).unwrap_or_else(|| "—".into());
+                known.insert(pid, (ppid, name, exe, Instant::now() - Duration::from_secs(60)));
+            }
+            let mut last_fg_hwnd: isize = 0;
+            let mut last_clip_seq: u32 = win_diag::clipboard_seq();
+
+            loop {
+                thread::sleep(Duration::from_millis(200));
+                let mut changed = false;
+
+                // 1. Fast Process Lifecycle (catches brief flashes like 250ms cmd.exe!)
+                let cur = win_diag::fast_proc_map();
+                let mut new_events: Vec<ProcessLifecycleEvent> = Vec::new();
+
+                for (&pid, (ppid, name)) in &cur {
+                    if !known.contains_key(&pid) {
+                        let exe = query_process_image_path(pid).unwrap_or_else(|| "—".into());
+                        let parent_name = cur
+                            .get(ppid)
+                            .map(|x| x.1.clone())
+                            .or_else(|| known.get(ppid).map(|x| x.1.clone()))
+                            .unwrap_or_else(|| format!("PID {}", ppid));
+                        known.insert(pid, (*ppid, name.clone(), exe.clone(), Instant::now()));
+                        new_events.push(ProcessLifecycleEvent {
+                            timestamp: Local::now(),
+                            kind: LifecycleKind::Spawn,
+                            pid,
+                            ppid: *ppid,
+                            name: name.clone(),
+                            parent_name,
+                            exe_path: exe,
+                            lived_ms: None,
+                            is_brief: false,
+                        });
+                    }
+                }
+
+                let exited: Vec<u32> = known
+                    .keys()
+                    .copied()
+                    .filter(|pid| !cur.contains_key(pid))
+                    .collect();
+                for pid in exited {
+                    if let Some((ppid, name, exe, born)) = known.remove(&pid) {
+                        let lived = born.elapsed().as_millis() as u64;
+                        let is_brief = lived < 5_000;
+                        let parent_name = cur
+                            .get(&ppid)
+                            .map(|x| x.1.clone())
+                            .unwrap_or_else(|| format!("PID {}", ppid));
+                        new_events.push(ProcessLifecycleEvent {
+                            timestamp: Local::now(),
+                            kind: LifecycleKind::Exit,
+                            pid,
+                            ppid,
+                            name,
+                            parent_name,
+                            exe_path: exe,
+                            lived_ms: Some(lived),
+                            is_brief,
+                        });
+                    }
+                }
+
+                // 2. Foreground Focus History
+                let mut new_focus: Option<FocusEvent> = None;
+                if let Some((hwnd, pid, pname, title, exe)) = win_diag::foreground_window_info() {
+                    if hwnd != last_fg_hwnd {
+                        last_fg_hwnd = hwnd;
+                        new_focus = Some(FocusEvent {
+                            timestamp: Local::now(),
+                            hwnd,
+                            pid,
+                            proc_name: pname,
+                            window_title: title,
+                            exe_path: exe,
+                        });
+                    }
+                }
+
+                // 3. Clipboard Change Watch
+                let mut new_clip: Option<ClipboardEvent> = None;
+                let seq = win_diag::clipboard_seq();
+                if seq != last_clip_seq {
+                    last_clip_seq = seq;
+                    let (pid, pname, exe, fmt, inferred) = win_diag::clipboard_owner_and_format();
+                    new_clip = Some(ClipboardEvent {
+                        timestamp: Local::now(),
+                        pid,
+                        proc_name: pname,
+                        exe_path: exe,
+                        format_kind: fmt,
+                        inferred,
+                    });
+                }
+
+                if !new_events.is_empty() || new_focus.is_some() || new_clip.is_some() {
+                    if let Ok(mut st) = diag_shared.lock() {
+                        for ev in new_events {
+                            st.lifecycle_events.push_front(ev);
+                            while st.lifecycle_events.len() > 200 {
+                                st.lifecycle_events.pop_back();
+                            }
+                        }
+                        if let Some(fe) = new_focus {
+                            st.focus_events.push_front(fe);
+                            while st.focus_events.len() > 150 {
+                                st.focus_events.pop_back();
+                            }
+                        }
+                        if let Some(ce) = new_clip {
+                            st.clipboard_events.push_front(ce);
+                            while st.clipboard_events.len() > 100 {
+                                st.clipboard_events.pop_back();
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+
+                if changed {
+                    diag_ctx.request_repaint();
+                }
+            }
+        });
+    }
 
     let worker_shared = shared.clone();
     thread::spawn(move || {
@@ -1448,6 +2198,52 @@ pub fn spawn_monitor_worker(
                         );
                         last_alert_at = Instant::now();
                     }
+                }
+
+                // Build Spike Replay frame (top 5 CPU / Memory / Disk processes at this exact instant)
+                let to_sample = |p: &ProcessEntry| TopProcSample {
+                    pid: p.pid,
+                    name: p.name.clone(),
+                    cpu_pct: p.cpu_pct,
+                    memory_mb: p.memory_mb,
+                    disk_kbs: p.disk_read_kbs + p.disk_write_kbs,
+                    exe_path: p.exe_path.clone(),
+                };
+                let mut by_cpu: Vec<&ProcessEntry> = snap.processes.iter().collect();
+                by_cpu.sort_by(|a, b| {
+                    b.cpu_pct
+                        .partial_cmp(&a.cpu_pct)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let top_cpu: Vec<TopProcSample> = by_cpu.iter().take(6).map(|p| to_sample(p)).collect();
+
+                let mut by_mem: Vec<&ProcessEntry> = snap.processes.iter().collect();
+                by_mem.sort_by(|a, b| {
+                    b.memory_mb
+                        .partial_cmp(&a.memory_mb)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let top_mem: Vec<TopProcSample> = by_mem.iter().take(6).map(|p| to_sample(p)).collect();
+
+                let mut by_disk: Vec<&ProcessEntry> = snap.processes.iter().collect();
+                by_disk.sort_by(|a, b| {
+                    (b.disk_read_kbs + b.disk_write_kbs)
+                        .partial_cmp(&(a.disk_read_kbs + a.disk_write_kbs))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let top_disk: Vec<TopProcSample> = by_disk.iter().take(6).map(|p| to_sample(p)).collect();
+
+                st.spike_frames.push_back(SpikeFrame {
+                    timestamp: snap.updated_at,
+                    total_cpu: cpu_total_pct,
+                    total_ram_pct: ram_pct,
+                    total_disk_kbs: total_disk_read_kbs + total_disk_write_kbs,
+                    top_cpu,
+                    top_mem,
+                    top_disk,
+                });
+                while st.spike_frames.len() > MAX_HISTORY {
+                    st.spike_frames.pop_front();
                 }
 
                 st.history.push_back(hist_pt);

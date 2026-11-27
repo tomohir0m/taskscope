@@ -773,6 +773,17 @@ pub fn draw_nav_icon(painter: &egui::Painter, rect: Rect, index: usize, color: C
             painter.line_segment([Pos2::new(r.center().x - 2.5, r.min.y + 5.5), Pos2::new(r.center().x, r.min.y + 3.0)], s);
             painter.line_segment([Pos2::new(r.center().x + 2.5, r.min.y + 5.5), Pos2::new(r.center().x, r.min.y + 3.0)], s);
         }
+        4 => {
+            // Diagnostics / Insights: crisp precision radar scope
+            let c = r.center();
+            let rad = (r.width().min(r.height()) * 0.42).max(3.5);
+            painter.circle_stroke(c, rad, s);
+            painter.circle_filled(c, 1.3, color);
+            painter.line_segment([Pos2::new(c.x, r.min.y), Pos2::new(c.x, c.y - rad + 1.5)], s);
+            painter.line_segment([Pos2::new(c.x, c.y + rad - 1.5), Pos2::new(c.x, r.max.y)], s);
+            painter.line_segment([Pos2::new(r.min.x, c.y), Pos2::new(c.x - rad + 1.5, c.y)], s);
+            painter.line_segment([Pos2::new(c.x + rad - 1.5, c.y), Pos2::new(r.max.x, c.y)], s);
+        }
         _ => {
             let pts = vec![
                 Pos2::new(r.center().x, r.min.y + 1.0),
