@@ -280,23 +280,120 @@ pub fn resume_process(pid: u32) -> Result<(), String> {
 pub fn open_file_location(exe_path: &str) -> Result<(), String> {
     let cleaned = extract_exe_from_command(exe_path);
     if cleaned.is_empty() || cleaned == "—" {
-        return Err("NO EXECUTABLE PATH".into());
+        return Err("実行パスを取得できませんでした（権限不足）".into());
     }
-    Command::new("explorer.exe")
-        .arg(format!("/select,{}", cleaned))
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    Ok(())
+
+    let normalized = normalize_win_path(&cleaned);
+    let path = std::path::Path::new(&normalized);
+
+    if path.is_dir() {
+        Command::new("explorer.exe")
+            .raw_arg(format!("\"{}\"", normalized))
+            .spawn()
+            .map_err(|e| format!("エクスプローラー起動失敗: {}", e))?;
+        return Ok(());
+    }
+
+    if path.exists() {
+        // Windows explorer.exe requires unquoted /select, followed by quoted path (raw_arg!)
+        Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", normalized))
+            .spawn()
+            .map_err(|e| format!("エクスプローラー起動失敗: {}", e))?;
+        return Ok(());
+    }
+
+    if let Some(parent) = path.parent() {
+        if parent.exists() {
+            let pstr = normalize_win_path(&parent.display().to_string());
+            Command::new("explorer.exe")
+                .raw_arg(format!("\"{}\"", pstr))
+                .spawn()
+                .map_err(|e| format!("エクスプローラー起動失敗: {}", e))?;
+            return Ok(());
+        }
+    }
+
+    Err(format!("ファイルが見つかりません: {}", normalized))
+}
+
+fn normalize_win_path(raw: &str) -> String {
+    let s = raw.trim().trim_matches('"');
+    let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+    s.replace('/', r"\")
+}
+
+fn expand_env_vars(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '%' {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '%') {
+                let end = i + 1 + rel_end;
+                let var_name: String = chars[i + 1..end].iter().collect();
+                if !var_name.is_empty() {
+                    if let Ok(val) = std::env::var(&var_name) {
+                        out.push_str(&val);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 pub fn extract_exe_from_command(cmd: &str) -> String {
     let t = cmd.trim();
+    if t.is_empty() || t == "—" {
+        return String::new();
+    }
+
+    // 1. Direct path check (handles unquoted paths with spaces like `C:\Program Files\...\app.exe`)
+    let whole_expanded = normalize_win_path(&expand_env_vars(t));
+    if std::path::Path::new(&whole_expanded).exists() {
+        return whole_expanded;
+    }
+
+    // 2. Quoted executable at the start of a command line: `"C:\Program Files\app.exe" --arg`
     if let Some(rest) = t.strip_prefix('"') {
         if let Some(end) = rest.find('"') {
-            return rest[..end].to_string();
+            return normalize_win_path(&expand_env_vars(&rest[..end]));
         }
     }
-    t.split_whitespace().next().unwrap_or("").to_string()
+
+    // 3. Unquoted command with spaces + arguments: scan for executable extensions followed by whitespace/EOF
+    let expanded = expand_env_vars(t);
+    let lower = expanded.to_lowercase();
+    for ext in [".exe", ".lnk", ".bat", ".cmd", ".com", ".msc", ".vbs", ".ps1"] {
+        let mut search_from = 0;
+        while let Some(pos) = lower[search_from..].find(ext) {
+            let end_idx = search_from + pos + ext.len();
+            let boundary_ok = end_idx == expanded.len()
+                || expanded[end_idx..]
+                    .chars()
+                    .next()
+                    .map(|c| c.is_whitespace() || c == '"' || c == ',')
+                    .unwrap_or(true);
+            if boundary_ok {
+                let cand = normalize_win_path(&expanded[..end_idx]);
+                if std::path::Path::new(&cand).exists() {
+                    return cand;
+                }
+            }
+            search_from = end_idx;
+        }
+    }
+
+    // 4. Fallback: first whitespace-delimited token
+    normalize_win_path(expanded.split_whitespace().next().unwrap_or(""))
 }
 
 // ---------------------------------------------------------------------------

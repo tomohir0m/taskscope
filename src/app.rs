@@ -112,14 +112,20 @@ enum NetStateFilter {
 struct DisplayRow {
     pid: u32,
     name: String,
-    prefix: String,
-    group_count: usize,
+    group_key: String,
+    depth: usize,
+    ancestor_continues: Vec<bool>,
+    is_last_sibling: bool,
+    has_children: bool,
+    is_expanded: bool,
+    child_count: usize,
     cpu_pct: f32,
     memory_mb: f64,
     disk_kbs: f64,
     is_pinned: bool,
     is_suspended: bool,
     is_group_header: bool,
+    is_group_child: bool,
 }
 
 pub struct TaskscopeApp {
@@ -142,6 +148,7 @@ pub struct TaskscopeApp {
     focus_search_requested: bool,
     selected_pid: Option<u32>,
     expanded_groups: HashSet<String>,
+    collapsed_tree_pids: HashSet<u32>,
     armed_kill_pid: Option<(u32, bool, Instant)>,
 
     // Lazy extra Windows process details
@@ -192,6 +199,7 @@ impl TaskscopeApp {
             focus_search_requested: false,
             selected_pid: None,
             expanded_groups: HashSet::new(),
+            collapsed_tree_pids: HashSet::new(),
             armed_kill_pid: None,
             cached_extra: None,
             show_affinity_panel: false,
@@ -482,81 +490,102 @@ impl TaskscopeApp {
                     .map(|pr| DisplayRow {
                         pid: pr.pid,
                         name: pr.name.clone(),
-                        prefix: String::new(),
-                        group_count: 1,
+                        group_key: pr.name.to_lowercase(),
+                        depth: 0,
+                        ancestor_continues: Vec::new(),
+                        is_last_sibling: true,
+                        has_children: false,
+                        is_expanded: false,
+                        child_count: 1,
                         cpu_pct: pr.cpu_pct,
                         memory_mb: pr.memory_mb,
                         disk_kbs: pr.disk_read_kbs + pr.disk_write_kbs,
                         is_pinned: self.store.pinned_names.contains(&pr.name.to_lowercase()),
                         is_suspended: *suspended.get(&pr.pid).unwrap_or(&false),
                         is_group_header: false,
+                        is_group_child: false,
                     })
                     .collect()
             }
             ProcViewMode::Grouped => {
+                // Group case-insensitively with deterministic ordering (zero refresh flicker!)
                 let mut groups: HashMap<String, Vec<&ProcessEntry>> = HashMap::new();
                 for pr in filtered {
-                    groups.entry(pr.name.clone()).or_default().push(pr);
+                    groups.entry(pr.name.to_lowercase()).or_default().push(pr);
                 }
-                let mut gvec: Vec<(String, Vec<&ProcessEntry>, f32, f64, f64)> = groups
+                let mut gvec: Vec<(String, String, Vec<&ProcessEntry>, f32, f64, f64)> = groups
                     .into_iter()
-                    .map(|(name, mut items)| {
+                    .map(|(key, mut items)| {
                         self.sort_proc_refs(&mut items);
+                        let disp_name = items[0].name.clone();
                         let cpu: f32 = items.iter().map(|i| i.cpu_pct).sum();
                         let mem: f64 = items.iter().map(|i| i.memory_mb).sum();
                         let disk: f64 = items.iter().map(|i| i.disk_read_kbs + i.disk_write_kbs).sum();
-                        (name, items, cpu, mem, disk)
+                        (key, disp_name, items, cpu, mem, disk)
                     })
                     .collect();
 
                 gvec.sort_by(|a, b| {
-                    let pin_a = self.store.pinned_names.contains(&a.0.to_lowercase());
-                    let pin_b = self.store.pinned_names.contains(&b.0.to_lowercase());
+                    let pin_a = self.store.pinned_names.contains(&a.0);
+                    let pin_b = self.store.pinned_names.contains(&b.0);
                     let ord = match self.sort_col {
-                        SortCol::Name => a.0.to_lowercase().cmp(&b.0.to_lowercase()),
-                        SortCol::Pid => a.1[0].pid.cmp(&b.1[0].pid),
-                        SortCol::Cpu => a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal),
-                        SortCol::Memory => a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal),
-                        SortCol::Disk => a.4.partial_cmp(&b.4).unwrap_or(std::cmp::Ordering::Equal),
+                        SortCol::Name => a.0.cmp(&b.0),
+                        SortCol::Pid => a.2[0].pid.cmp(&b.2[0].pid),
+                        SortCol::Cpu => a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal),
+                        SortCol::Memory => a.4.partial_cmp(&b.4).unwrap_or(std::cmp::Ordering::Equal),
+                        SortCol::Disk => a.5.partial_cmp(&b.5).unwrap_or(std::cmp::Ordering::Equal),
                     };
-                    pin_b.cmp(&pin_a).then_with(|| if self.sort_desc { ord.reverse() } else { ord })
+                    pin_b
+                        .cmp(&pin_a)
+                        .then_with(|| if self.sort_desc { ord.reverse() } else { ord })
+                        .then_with(|| a.0.cmp(&b.0))
+                        .then_with(|| a.2[0].pid.cmp(&b.2[0].pid))
                 });
 
                 let mut rows = Vec::new();
-                for (name, items, cpu, mem, disk) in gvec {
+                for (key, disp_name, items, cpu, mem, disk) in gvec {
                     let count = items.len();
                     let rep_pid = items[0].pid;
-                    let is_pinned = self.store.pinned_names.contains(&name.to_lowercase());
-                    let expanded = self.expanded_groups.contains(&name);
+                    let is_pinned = self.store.pinned_names.contains(&key);
+                    let expanded = count > 1 && self.expanded_groups.contains(&key);
                     rows.push(DisplayRow {
                         pid: rep_pid,
-                        name: name.clone(),
-                        prefix: if count > 1 {
-                            if expanded { "▾ ".into() } else { "▸ ".into() }
-                        } else {
-                            "  ".into()
-                        },
-                        group_count: count,
+                        name: disp_name,
+                        group_key: key.clone(),
+                        depth: 0,
+                        ancestor_continues: Vec::new(),
+                        is_last_sibling: true,
+                        has_children: count > 1,
+                        is_expanded: expanded,
+                        child_count: count,
                         cpu_pct: cpu,
                         memory_mb: mem,
                         disk_kbs: disk,
                         is_pinned,
                         is_suspended: count == 1 && *suspended.get(&rep_pid).unwrap_or(&false),
                         is_group_header: count > 1,
+                        is_group_child: false,
                     });
-                    if count > 1 && expanded {
-                        for child in items {
+                    if expanded {
+                        let n_items = items.len();
+                        for (ci, child) in items.into_iter().enumerate() {
                             rows.push(DisplayRow {
                                 pid: child.pid,
                                 name: child.name.clone(),
-                                prefix: "   └ ".into(),
-                                group_count: 1,
+                                group_key: key.clone(),
+                                depth: 1,
+                                ancestor_continues: Vec::new(),
+                                is_last_sibling: ci + 1 == n_items,
+                                has_children: false,
+                                is_expanded: false,
+                                child_count: 1,
                                 cpu_pct: child.cpu_pct,
                                 memory_mb: child.memory_mb,
                                 disk_kbs: child.disk_read_kbs + child.disk_write_kbs,
                                 is_pinned,
                                 is_suspended: *suspended.get(&child.pid).unwrap_or(&false),
                                 is_group_header: false,
+                                is_group_child: true,
                             });
                         }
                     }
@@ -576,51 +605,147 @@ impl TaskscopeApp {
                     }
                     roots.push(pr);
                 }
-                self.sort_proc_refs(&mut roots);
+
+                // Sort roots by subtree aggregate so busy process trees float cleanly to the top
+                let mut sub_cache: HashMap<u32, (f32, f64, f64, usize)> = HashMap::new();
+                for &r in &roots {
+                    Self::compute_subtree_stats(r, &children, &mut sub_cache, &mut HashSet::new());
+                }
+                roots.sort_by(|a, b| {
+                    let pa = self.store.pinned_names.contains(&a.name.to_lowercase());
+                    let pb = self.store.pinned_names.contains(&b.name.to_lowercase());
+                    let sa = sub_cache.get(&a.pid).copied().unwrap_or((a.cpu_pct, a.memory_mb, a.disk_read_kbs + a.disk_write_kbs, 0));
+                    let sb = sub_cache.get(&b.pid).copied().unwrap_or((b.cpu_pct, b.memory_mb, b.disk_read_kbs + b.disk_write_kbs, 0));
+                    let ord = match self.sort_col {
+                        SortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                        SortCol::Pid => a.pid.cmp(&b.pid),
+                        SortCol::Cpu => sa.0.partial_cmp(&sb.0).unwrap_or(std::cmp::Ordering::Equal),
+                        SortCol::Memory => sa.1.partial_cmp(&sb.1).unwrap_or(std::cmp::Ordering::Equal),
+                        SortCol::Disk => sa.2.partial_cmp(&sb.2).unwrap_or(std::cmp::Ordering::Equal),
+                    };
+                    pb.cmp(&pa)
+                        .then_with(|| if self.sort_desc { ord.reverse() } else { ord })
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                        .then_with(|| a.pid.cmp(&b.pid))
+                });
+
                 let mut rows = Vec::with_capacity(filtered.len());
                 let mut visited = HashSet::new();
-                for root in roots {
-                    self.push_tree_rows(root, 0, &children, suspended, &mut visited, &mut rows);
+                let mut ancestor_continues = Vec::new();
+                let n_roots = roots.len();
+                for (ri, root) in roots.into_iter().enumerate() {
+                    self.push_tree_rows(
+                        root,
+                        0,
+                        ri + 1 == n_roots,
+                        &mut ancestor_continues,
+                        &children,
+                        &sub_cache,
+                        suspended,
+                        &mut visited,
+                        &mut rows,
+                    );
                 }
                 rows
             }
         }
     }
 
+    fn compute_subtree_stats(
+        proc_: &ProcessEntry,
+        children: &HashMap<u32, Vec<&ProcessEntry>>,
+        cache: &mut HashMap<u32, (f32, f64, f64, usize)>,
+        visiting: &mut HashSet<u32>,
+    ) -> (f32, f64, f64, usize) {
+        if let Some(&v) = cache.get(&proc_.pid) {
+            return v;
+        }
+        if !visiting.insert(proc_.pid) {
+            return (proc_.cpu_pct, proc_.memory_mb, proc_.disk_read_kbs + proc_.disk_write_kbs, 0);
+        }
+        let mut cpu = proc_.cpu_pct;
+        let mut mem = proc_.memory_mb;
+        let mut disk = proc_.disk_read_kbs + proc_.disk_write_kbs;
+        let mut desc = 0usize;
+        if let Some(kids) = children.get(&proc_.pid) {
+            for &k in kids {
+                let (kc, km, kd, kdesc) = Self::compute_subtree_stats(k, children, cache, visiting);
+                cpu += kc;
+                mem += km;
+                disk += kd;
+                desc += 1 + kdesc;
+            }
+        }
+        visiting.remove(&proc_.pid);
+        let res = (cpu, mem, disk, desc);
+        cache.insert(proc_.pid, res);
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn push_tree_rows(
         &self,
         proc_: &ProcessEntry,
         depth: usize,
+        is_last_sibling: bool,
+        ancestor_continues: &mut Vec<bool>,
         children: &HashMap<u32, Vec<&ProcessEntry>>,
+        sub_cache: &HashMap<u32, (f32, f64, f64, usize)>,
         suspended: &HashMap<u32, bool>,
         visited: &mut HashSet<u32>,
         out: &mut Vec<DisplayRow>,
     ) {
-        if !visited.insert(proc_.pid) || depth > 10 {
+        if !visited.insert(proc_.pid) || depth > 8 {
             return;
         }
-        let prefix = if depth == 0 {
-            String::new()
-        } else {
-            format!("{}└ ", "  ".repeat(depth.saturating_sub(1)))
-        };
+        let kids_opt = children.get(&proc_.pid).filter(|v| !v.is_empty());
+        let has_children = kids_opt.is_some();
+        let is_expanded = has_children && !self.collapsed_tree_pids.contains(&proc_.pid);
+        let desc_count = sub_cache.get(&proc_.pid).map(|x| x.3).unwrap_or(0);
+
         out.push(DisplayRow {
             pid: proc_.pid,
             name: proc_.name.clone(),
-            prefix,
-            group_count: 1,
+            group_key: proc_.name.to_lowercase(),
+            depth,
+            ancestor_continues: ancestor_continues.clone(),
+            is_last_sibling,
+            has_children,
+            is_expanded,
+            child_count: desc_count,
             cpu_pct: proc_.cpu_pct,
             memory_mb: proc_.memory_mb,
             disk_kbs: proc_.disk_read_kbs + proc_.disk_write_kbs,
             is_pinned: self.store.pinned_names.contains(&proc_.name.to_lowercase()),
             is_suspended: *suspended.get(&proc_.pid).unwrap_or(&false),
             is_group_header: false,
+            is_group_child: false,
         });
-        if let Some(kids) = children.get(&proc_.pid) {
-            let mut sorted = kids.clone();
-            self.sort_proc_refs(&mut sorted);
-            for k in sorted {
-                self.push_tree_rows(k, depth + 1, children, suspended, visited, out);
+
+        if is_expanded {
+            if let Some(kids) = kids_opt {
+                let mut sorted = kids.clone();
+                self.sort_proc_refs(&mut sorted);
+                if depth > 0 {
+                    ancestor_continues.push(!is_last_sibling);
+                }
+                let n = sorted.len();
+                for (ki, k) in sorted.into_iter().enumerate() {
+                    self.push_tree_rows(
+                        k,
+                        depth + 1,
+                        ki + 1 == n,
+                        ancestor_continues,
+                        children,
+                        sub_cache,
+                        suspended,
+                        visited,
+                        out,
+                    );
+                }
+                if depth > 0 {
+                    ancestor_continues.pop();
+                }
             }
         }
     }
@@ -638,7 +763,10 @@ impl TaskscopeApp {
                     .partial_cmp(&(b.disk_read_kbs + b.disk_write_kbs))
                     .unwrap_or(std::cmp::Ordering::Equal),
             };
-            pb.cmp(&pa).then_with(|| if self.sort_desc { ord.reverse() } else { ord })
+            pb.cmp(&pa)
+                .then_with(|| if self.sort_desc { ord.reverse() } else { ord })
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.pid.cmp(&b.pid))
         });
     }
 }
@@ -1297,6 +1425,55 @@ impl TaskscopeApp {
                     .size(9.5)
                     .color(p.ink_dim),
                 );
+                if self.proc_view == ProcViewMode::Tree {
+                    ui.add_space(6.0);
+                    let any_collapsed = !self.collapsed_tree_pids.is_empty();
+                    if compact_btn(
+                        ui,
+                        if any_collapsed {
+                            if ja { "全展開" } else { "EXPAND ALL" }
+                        } else if ja {
+                            "全折畳"
+                        } else {
+                            "COLLAPSE"
+                        },
+                        p,
+                    ) {
+                        if any_collapsed {
+                            self.collapsed_tree_pids.clear();
+                        } else {
+                            for r in &rows {
+                                if r.has_children {
+                                    self.collapsed_tree_pids.insert(r.pid);
+                                }
+                            }
+                        }
+                    }
+                } else if self.proc_view == ProcViewMode::Grouped {
+                    ui.add_space(6.0);
+                    let any_expanded = !self.expanded_groups.is_empty();
+                    if compact_btn(
+                        ui,
+                        if any_expanded {
+                            if ja { "全折畳" } else { "COLLAPSE" }
+                        } else if ja {
+                            "全展開"
+                        } else {
+                            "EXPAND ALL"
+                        },
+                        p,
+                    ) {
+                        if any_expanded {
+                            self.expanded_groups.clear();
+                        } else {
+                            for r in &rows {
+                                if r.is_group_header {
+                                    self.expanded_groups.insert(r.group_key.clone());
+                                }
+                            }
+                        }
+                    }
+                }
             });
         });
 
@@ -1436,7 +1613,7 @@ impl TaskscopeApp {
                             let x_mem = x_cpu + col_cpu_w;
                             let x_disk = x_mem + col_mem_w;
 
-                            // Base row fill (zebra stripe / hover / neutral selected)
+                            // Base row fill (zebra stripe / expanded group tint / hover / neutral selected)
                             if selected {
                                 painter.rect_filled(rect, Rounding::ZERO, p.selected_row);
                                 if p.is_fluent {
@@ -1448,6 +1625,8 @@ impl TaskscopeApp {
                                 }
                             } else if resp.hovered() {
                                 painter.rect_filled(rect, Rounding::ZERO, p.hover);
+                            } else if row.is_group_header && row.is_expanded {
+                                painter.rect_filled(rect, Rounding::ZERO, with_alpha(p.table_header, 190));
                             } else if idx % 2 == 1 {
                                 painter.rect_filled(rect, Rounding::ZERO, p.row_alt);
                             }
@@ -1492,27 +1671,114 @@ impl TaskscopeApp {
                                 p.ink_dim
                             };
 
-                            let mut disp_name = format!("{}{}", row.prefix, row.name);
-                            if row.group_count > 1 {
-                                disp_name.push_str(&format!(" ({})", row.group_count));
-                            }
-                            if row.is_suspended {
-                                disp_name.push_str(if ja { " [停止中]" } else { " [PAUSED]" });
-                            } else if row.is_pinned {
-                                disp_name.push_str(" ●");
-                            }
+                            let cy = rect.center().y;
                             let name_clip = Rect::from_min_max(
-                                Pos2::new(x_name + 10.0, rect.min.y),
+                                Pos2::new(x_name + 4.0, rect.min.y),
                                 Pos2::new(x_pid - 6.0, rect.max.y),
                             );
-                            let cy = rect.center().y;
-                            painter.with_clip_rect(name_clip).text(
-                                Pos2::new(x_name + 10.0, cy),
+                            let name_pt = painter.with_clip_rect(name_clip);
+
+                            // --- VECTOR TREE / GROUP HIERARCHY GUIDES & CHEVRONS ---
+                            let is_hier = self.proc_view != ProcViewMode::Flat;
+                            let step_w = 16.0_f32;
+                            let base_x = x_name + 12.0;
+                            let guide_col = if selected && !p.is_fluent {
+                                with_alpha(p.accent_fg, 115)
+                            } else {
+                                with_alpha(p.rule_strong, 165)
+                            };
+                            let guide_stroke = Stroke::new(1.0_f32, guide_col);
+
+                            // Draw continuous ancestor vertical guide rails
+                            if is_hier && row.depth > 0 {
+                                for (anc_idx, &continues) in row.ancestor_continues.iter().enumerate() {
+                                    if continues {
+                                        let gx = base_x + anc_idx as f32 * step_w + 5.0;
+                                        name_pt.line_segment(
+                                            [Pos2::new(gx, rect.min.y), Pos2::new(gx, rect.max.y)],
+                                            guide_stroke,
+                                        );
+                                    }
+                                }
+                                // Current branch stem (T-junction or L-elbow)
+                                let parent_col_idx = row.depth - 1;
+                                let gx = base_x + parent_col_idx as f32 * step_w + 5.0;
+                                let stem_end_y = if row.is_last_sibling { cy } else { rect.max.y };
+                                name_pt.line_segment(
+                                    [Pos2::new(gx, rect.min.y), Pos2::new(gx, stem_end_y)],
+                                    guide_stroke,
+                                );
+                                let arm_end_x = gx + if row.has_children { 8.0 } else { 11.0 };
+                                name_pt.line_segment(
+                                    [Pos2::new(gx, cy), Pos2::new(arm_end_x, cy)],
+                                    guide_stroke,
+                                );
+                            }
+
+                            // Chevron (expandable parent / group header) or crisp node dot
+                            let mut text_x = if is_hier {
+                                base_x + row.depth as f32 * step_w
+                            } else {
+                                x_name + 10.0
+                            };
+                            let mut chevron_rect: Option<Rect> = None;
+
+                            if is_hier {
+                                if row.has_children {
+                                    let ch_center = Pos2::new(text_x + 5.0, cy);
+                                    chevron_rect = Some(Rect::from_center_size(ch_center, Vec2::new(18.0, row_h)));
+                                    // Downward continuation line under expanded parent node
+                                    if row.is_expanded {
+                                        name_pt.line_segment(
+                                            [Pos2::new(ch_center.x, cy + 6.0), Pos2::new(ch_center.x, rect.max.y)],
+                                            guide_stroke,
+                                        );
+                                    }
+                                    draw_chevron(&name_pt, ch_center, row.is_expanded, if row.is_expanded { fg_main } else { fg_sub });
+                                    text_x += 16.0;
+                                } else if row.depth > 0 {
+                                    // Subtle precision node dot for child items
+                                    let dot_col = if row.is_group_child {
+                                        with_alpha(fg_dim, 160)
+                                    } else {
+                                        with_alpha(p.accent, 190)
+                                    };
+                                    name_pt.circle_filled(Pos2::new(text_x + 3.0, cy), 2.0, dot_col);
+                                    text_x += 10.0;
+                                } else {
+                                    // Root single item aligns cleanly with parent names
+                                    text_x += 16.0;
+                                }
+                            }
+
+                            let mut disp_name = row.name.clone();
+                            if row.is_suspended {
+                                disp_name.push_str(if ja { " [停止中]" } else { " [PAUSED]" });
+                            }
+                            let name_font = FontId::proportional(11.5);
+                            let name_col = if row.is_group_child && !selected { fg_sub } else { fg_main };
+                            let name_galley = name_pt.layout_no_wrap(disp_name.clone(), name_font.clone(), name_col);
+                            let name_w = name_galley.size().x;
+                            name_pt.text(
+                                Pos2::new(text_x, cy),
                                 Align2::LEFT_CENTER,
                                 disp_name,
-                                FontId::proportional(11.5),
-                                fg_main,
+                                name_font,
+                                name_col,
                             );
+
+                            // Crisp pill badge for Group member count (e.g. `12`) or collapsed Tree descendants (e.g. `+4`)
+                            let mut badge_x = text_x + name_w + 6.0;
+                            if row.is_group_header && row.child_count > 1 {
+                                let badge_txt = format!("{}", row.child_count);
+                                badge_x = draw_inline_badge(&name_pt, badge_x, cy, &badge_txt, selected && !p.is_fluent, p);
+                            } else if self.proc_view == ProcViewMode::Tree && row.has_children && !row.is_expanded && row.child_count > 0 {
+                                let badge_txt = format!("+{}", row.child_count);
+                                badge_x = draw_inline_badge(&name_pt, badge_x, cy, &badge_txt, selected && !p.is_fluent, p);
+                            }
+                            if row.is_pinned && !row.is_group_child && badge_x + 8.0 < x_pid - 6.0 {
+                                name_pt.circle_filled(Pos2::new(badge_x + 3.0, cy), 2.5, if selected && !p.is_fluent { p.accent_fg } else { p.accent });
+                            }
 
                             painter.text(
                                 Pos2::new(x_cpu - 8.0, cy),
@@ -1549,13 +1815,30 @@ impl TaskscopeApp {
                             );
 
                             if resp.clicked() {
+                                let click_pos = resp.interact_pointer_pos();
+                                let hit_chevron = chevron_rect
+                                    .zip(click_pos)
+                                    .map(|(cr, cp)| cr.contains(cp))
+                                    .unwrap_or(false);
+
                                 if row.is_group_header {
-                                    if !self.expanded_groups.remove(&row.name) {
-                                        self.expanded_groups.insert(row.name.clone());
+                                    if !self.expanded_groups.remove(&row.group_key) {
+                                        self.expanded_groups.insert(row.group_key.clone());
                                     }
+                                    self.selected_pid = Some(row.pid);
+                                    self.armed_kill_pid = None;
+                                } else if self.proc_view == ProcViewMode::Tree && row.has_children && hit_chevron {
+                                    if !self.collapsed_tree_pids.remove(&row.pid) {
+                                        self.collapsed_tree_pids.insert(row.pid);
+                                    }
+                                } else {
+                                    self.selected_pid = Some(row.pid);
+                                    self.armed_kill_pid = None;
                                 }
-                                self.selected_pid = Some(row.pid);
-                                self.armed_kill_pid = None;
+                            } else if resp.double_clicked() && self.proc_view == ProcViewMode::Tree && row.has_children {
+                                if !self.collapsed_tree_pids.remove(&row.pid) {
+                                    self.collapsed_tree_pids.insert(row.pid);
+                                }
                             }
 
                             let r_pid = row.pid;
@@ -3078,6 +3361,53 @@ fn window_ctrl_btn(ui: &mut egui::Ui, glyph: &str, is_close: bool, p: &Palette) 
     painter.rect_filled(rect.shrink(0.5), Rounding::same(p.radius), fill);
     painter.text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::monospace(12.0), fg);
     resp.clicked()
+}
+
+fn draw_chevron(painter: &egui::Painter, center: Pos2, expanded: bool, color: Color32) {
+    let s = Stroke::new(1.35_f32, color);
+    let pts = if expanded {
+        vec![
+            Pos2::new(center.x - 3.5, center.y - 1.5),
+            Pos2::new(center.x, center.y + 2.2),
+            Pos2::new(center.x + 3.5, center.y - 1.5),
+        ]
+    } else {
+        vec![
+            Pos2::new(center.x - 1.5, center.y - 3.5),
+            Pos2::new(center.x + 2.2, center.y),
+            Pos2::new(center.x - 1.5, center.y + 3.5),
+        ]
+    };
+    painter.add(egui::Shape::line(pts, s));
+}
+
+fn draw_inline_badge(
+    painter: &egui::Painter,
+    x: f32,
+    cy: f32,
+    text: &str,
+    inverted: bool,
+    p: &Palette,
+) -> f32 {
+    let font = FontId::monospace(9.0);
+    let fg = if inverted { p.accent_fg } else { p.ink_mid };
+    let galley = painter.layout_no_wrap(text.to_string(), font.clone(), fg);
+    let bw = (galley.size().x + 9.0).max(18.0);
+    let bh = 15.0_f32;
+    let brect = Rect::from_min_size(Pos2::new(x, cy - bh * 0.5), Vec2::new(bw, bh));
+    let (bg, border) = if inverted {
+        (with_alpha(p.accent_fg, 32), with_alpha(p.accent_fg, 110))
+    } else {
+        (p.control_bg, p.hairline)
+    };
+    painter.rect(
+        brect.shrink(0.5),
+        Rounding::same(if p.is_fluent { 3.0 } else { 2.0 }),
+        bg,
+        Stroke::new(1.0_f32, border),
+    );
+    painter.text(brect.center(), Align2::CENTER_CENTER, text, font, fg);
+    brect.max.x + 4.0
 }
 
 fn localize_startup_source(source: &str, ja: bool) -> &'static str {
