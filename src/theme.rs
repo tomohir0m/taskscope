@@ -653,6 +653,9 @@ pub fn catalog_row(
     p: &Palette,
 ) -> bool {
     let w = ui.available_width();
+    // Reserve a paint slot BEHIND the labels so hover fill never covers the text!
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+
     let row_resp = Frame::none()
         .inner_margin(Margin::symmetric(2.0, 5.5))
         .show(ui, |ui| {
@@ -688,10 +691,13 @@ pub fn catalog_row(
         let r = row_resp.interact(Sense::click());
         if r.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            ui.painter().rect_filled(
-                r.rect.expand2(Vec2::new(4.0, 0.0)),
-                Rounding::same(p.radius),
-                p.hover,
+            ui.painter().set(
+                bg_idx,
+                egui::Shape::rect_filled(
+                    r.rect.expand2(Vec2::new(4.0, 0.0)),
+                    Rounding::same(p.radius),
+                    p.hover,
+                ),
             );
         }
         r.clicked()
