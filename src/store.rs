@@ -1,0 +1,140 @@
+use crate::theme::{FontPreset, ThemeKind};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PerfVizMode {
+    Overview,
+    Cores,
+    Memory,
+    GpuIo,
+}
+
+impl PerfVizMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Overview => "01 OVERVIEW",
+            Self::Cores => "02 CORES",
+            Self::Memory => "03 MEMORY",
+            Self::GpuIo => "04 GPU / IO",
+        }
+    }
+
+    pub fn cutout(&self) -> &'static str {
+        match self {
+            Self::Overview => "OVERVIEW",
+            Self::Cores => "CORES",
+            Self::Memory => "MEMORY",
+            Self::GpuIo => "GPU",
+        }
+    }
+
+    pub fn all() -> &'static [PerfVizMode] {
+        &[Self::Overview, Self::Cores, Self::Memory, Self::GpuIo]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RefreshRate {
+    Ms500,
+    Sec1,
+    Sec2,
+    Sec5,
+    Paused,
+}
+
+impl RefreshRate {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Ms500 => "0.5S",
+            Self::Sec1 => "1S",
+            Self::Sec2 => "2S",
+            Self::Sec5 => "5S",
+            Self::Paused => "PAUSE",
+        }
+    }
+
+    pub fn duration(&self) -> Option<Duration> {
+        match self {
+            Self::Ms500 => Some(Duration::from_millis(500)),
+            Self::Sec1 => Some(Duration::from_secs(1)),
+            Self::Sec2 => Some(Duration::from_secs(2)),
+            Self::Sec5 => Some(Duration::from_secs(5)),
+            Self::Paused => None,
+        }
+    }
+
+    pub fn all() -> &'static [RefreshRate] {
+        &[
+            Self::Ms500,
+            Self::Sec1,
+            Self::Sec2,
+            Self::Sec5,
+            Self::Paused,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub theme: ThemeKind,
+    pub font_preset: FontPreset,
+    pub perf_mode: PerfVizMode,
+    pub refresh_rate: RefreshRate,
+    pub confirm_before_kill: bool,
+    pub always_on_top: bool,
+    pub privacy_mask: bool,
+    pub cpu_alert_pct: f32,
+    pub ram_alert_pct: f32,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeKind::Noir,
+            font_preset: FontPreset::IbmPlex,
+            perf_mode: PerfVizMode::Overview,
+            refresh_rate: RefreshRate::Sec1,
+            confirm_before_kill: true,
+            always_on_top: false,
+            privacy_mask: false,
+            cpu_alert_pct: 85.0,
+            ram_alert_pct: 88.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PersistedStore {
+    pub settings: AppSettings,
+    pub pinned_names: HashSet<String>,
+}
+
+impl PersistedStore {
+    pub fn storage_path() -> PathBuf {
+        let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+        base.join("taskscope").join("state.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::storage_path();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(parsed) = serde_json::from_str::<Self>(&text) {
+                return parsed;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save(&self) {
+        let path = Self::storage_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(&path, json);
+        }
+    }
+}
