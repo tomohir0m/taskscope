@@ -22,9 +22,8 @@ pub fn draw_perf_plate(
     p: &Palette,
 ) -> PerfInteraction {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
-    let painter = ui.painter_at(rect);
-
-    let content = draw_adaptive_plate_frame(&painter, rect, mode.cutout(), p);
+    let content = draw_adaptive_plate_frame(ui.painter(), rect, mode.cutout(), p);
+    let painter = ui.painter_at(rect.shrink(1.0));
     let hover_pos = resp.hover_pos();
     let clicked_pos = if resp.clicked() {
         resp.interact_pointer_pos().or(hover_pos)
@@ -54,7 +53,7 @@ fn draw_adaptive_plate_frame(
 ) -> Rect {
     if p.is_fluent {
         painter.rect(
-            rect,
+            rect.shrink(0.5),
             Rounding::same(p.card_radius),
             p.card,
             Stroke::new(1.0_f32, p.hairline),
@@ -62,7 +61,7 @@ fn draw_adaptive_plate_frame(
         rect.shrink2(Vec2::new(20.0, 18.0))
     } else {
         painter.rect(
-            rect,
+            rect.shrink(0.5),
             Rounding::same(2.0),
             p.well,
             Stroke::new(1.0_f32, p.hairline),
@@ -825,8 +824,8 @@ pub fn draw_mini_sparkline(
         });
     });
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect(rect, Rounding::same(p.radius), p.well, Stroke::new(1.0_f32, p.hairline));
+    let painter = ui.painter();
+    painter.rect(rect.shrink(0.5), Rounding::same(p.radius), p.well, Stroke::new(1.0_f32, p.hairline));
 
     if values.len() >= 2 {
         let max_v = max_val.max(1.0);

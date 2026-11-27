@@ -458,31 +458,34 @@ pub fn typo_switch(ui: &mut egui::Ui, label: &str, active: bool, p: &Palette) ->
         FontId::monospace(10.5)
     };
     let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), p.ink);
-    let desired = Vec2::new(galley.size().x + if p.is_fluent { 16.0 } else { 8.0 }, 24.0);
+    let desired = Vec2::new(
+        galley.size().x + if p.is_fluent { 18.0 } else { 8.0 },
+        if p.is_fluent { 26.0 } else { 24.0 },
+    );
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let painter = ui.painter_at(rect);
+    let painter = ui.painter();
+    let draw_rect = rect.shrink(0.5);
 
     if p.is_fluent {
         if active {
             painter.rect(
-                rect,
+                draw_rect,
                 Rounding::same(p.radius),
                 p.selected_row,
                 Stroke::new(1.0_f32, p.rule_strong),
             );
-            // Tiny crisp 2px bottom accent pip (never blue-on-blue fill!)
-            painter.line_segment(
-                [
-                    Pos2::new(rect.min.x + 8.0, rect.max.y - 1.5),
-                    Pos2::new(rect.max.x - 8.0, rect.max.y - 1.5),
-                ],
-                Stroke::new(2.0_f32, p.accent),
+            // Clean inset 2px bottom accent pill (never overlaps corner curves or border)
+            let pip_w = (draw_rect.width() - 16.0).max(12.0);
+            let pip_rect = Rect::from_center_size(
+                Pos2::new(draw_rect.center().x, draw_rect.max.y - 2.5),
+                Vec2::new(pip_w, 2.0),
             );
+            painter.rect_filled(pip_rect, Rounding::same(1.0), p.accent);
         } else if resp.hovered() {
-            painter.rect_filled(rect, Rounding::same(p.radius), p.control_hover);
+            painter.rect_filled(draw_rect, Rounding::same(p.radius), p.control_hover);
         }
         let fg = if active || resp.hovered() { p.ink } else { p.ink_mid };
         painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
@@ -504,7 +507,6 @@ pub fn typo_switch(ui: &mut egui::Ui, label: &str, active: bool, p: &Palette) ->
 
 /// Crisp WinUI 3 / Swiss Mono button.
 /// `primary == true` uses solid accent with guaranteed high-contrast foreground (`accent_fg`).
-/// `selected_neutral == true` (for toggles/options) uses calm neutral elevated fill so blue NEVER stacks on blue.
 pub fn action_btn(ui: &mut egui::Ui, label: &str, primary: bool, p: &Palette) -> bool {
     let font = if p.is_fluent {
         FontId::proportional(11.5)
@@ -517,7 +519,8 @@ pub fn action_btn(ui: &mut egui::Ui, label: &str, primary: bool, p: &Palette) ->
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let painter = ui.painter_at(rect);
+    let painter = ui.painter();
+    let draw_rect = rect.shrink(0.5);
     let (fill, stroke_col, fg) = if primary {
         let bg = if resp.hovered() {
             blend(p.accent, p.canvas, 0.14)
@@ -535,7 +538,41 @@ pub fn action_btn(ui: &mut egui::Ui, label: &str, primary: bool, p: &Palette) ->
         )
     };
     painter.rect(
-        rect,
+        draw_rect,
+        Rounding::same(p.radius),
+        fill,
+        Stroke::new(1.0_f32, stroke_col),
+    );
+    painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+    resp.clicked()
+}
+
+/// Compact inline table row button (22px tall, crisp unclipped rounding).
+pub fn compact_btn(ui: &mut egui::Ui, label: &str, p: &Palette) -> bool {
+    let font = if p.is_fluent {
+        FontId::proportional(10.5)
+    } else {
+        FontId::monospace(9.5)
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), p.ink);
+    let desired = Vec2::new(galley.size().x + 14.0, 22.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let painter = ui.painter();
+    let draw_rect = rect.shrink(0.5);
+    let (fill, stroke_col, fg) = if resp.hovered() {
+        (p.control_hover, p.rule_strong, p.ink)
+    } else {
+        (
+            if p.is_fluent { p.control_bg } else { Color32::TRANSPARENT },
+            p.hairline,
+            if p.is_fluent { p.ink } else { p.ink_mid },
+        )
+    };
+    painter.rect(
+        draw_rect,
         Rounding::same(p.radius),
         fill,
         Stroke::new(1.0_f32, stroke_col),
@@ -556,7 +593,8 @@ pub fn toggle_btn(ui: &mut egui::Ui, label: &str, active: bool, p: &Palette) -> 
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let painter = ui.painter_at(rect);
+    let painter = ui.painter();
+    let draw_rect = rect.shrink(0.5);
     let (fill, border, fg) = if active {
         (p.selected_row, p.accent, p.ink)
     } else if resp.hovered() {
@@ -564,7 +602,7 @@ pub fn toggle_btn(ui: &mut egui::Ui, label: &str, active: bool, p: &Palette) -> 
     } else {
         (p.control_bg, p.hairline, p.ink_mid)
     };
-    painter.rect(rect, Rounding::same(p.radius), fill, Stroke::new(1.0_f32, border));
+    painter.rect(draw_rect, Rounding::same(p.radius), fill, Stroke::new(1.0_f32, border));
     painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
     resp.clicked()
 }
@@ -581,7 +619,8 @@ pub fn danger_btn(ui: &mut egui::Ui, label: &str, armed: bool, p: &Palette) -> b
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let painter = ui.painter_at(rect);
+    let painter = ui.painter();
+    let draw_rect = rect.shrink(0.5);
     let (fill, border, fg) = if armed {
         (p.danger, p.danger, p.accent_fg)
     } else if resp.hovered() {
@@ -593,7 +632,7 @@ pub fn danger_btn(ui: &mut egui::Ui, label: &str, armed: bool, p: &Palette) -> b
             if p.is_fluent { p.ink } else { p.ink_mid },
         )
     };
-    painter.rect(rect, Rounding::same(p.radius), fill, Stroke::new(1.0_f32, border));
+    painter.rect(draw_rect, Rounding::same(p.radius), fill, Stroke::new(1.0_f32, border));
     painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
     resp.clicked()
 }
@@ -619,18 +658,23 @@ pub fn catalog_row(
         .show(ui, |ui| {
             ui.set_width(w);
             ui.horizontal(|ui| {
-                ui.add_sized(
-                    [104.0, 16.0],
-                    egui::Label::new(
-                        RichText::new(key)
-                            .font(if p.is_fluent {
-                                FontId::proportional(11.0)
-                            } else {
-                                FontId::monospace(9.5)
-                            })
-                            .color(p.ink_dim),
-                    )
-                    .truncate(),
+                ui.allocate_ui_with_layout(
+                    Vec2::new(108.0, 18.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(key)
+                                    .font(if p.is_fluent {
+                                        FontId::proportional(11.0)
+                                    } else {
+                                        FontId::monospace(9.5)
+                                    })
+                                    .color(p.ink_dim),
+                            )
+                            .truncate(),
+                        );
+                    },
                 );
                 ui.add(
                     egui::Label::new(RichText::new(value).monospace().size(11.0).color(p.ink))

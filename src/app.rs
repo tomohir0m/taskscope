@@ -6,9 +6,9 @@ use crate::monitor::{
 };
 use crate::store::{Language, PerfVizMode, PersistedStore, RefreshRate};
 use crate::theme::{
-    action_btn, adaptive_section_frame, apply_fonts, apply_theme, catalog_row, danger_btn,
-    draw_nav_icon, heat_tint, paint_stage_backdrop, rule, toggle_btn, typo_switch, with_alpha,
-    FontPreset, Palette, ThemeKind,
+    action_btn, adaptive_section_frame, apply_fonts, apply_theme, catalog_row, compact_btn,
+    danger_btn, draw_nav_icon, heat_tint, paint_stage_backdrop, rule, toggle_btn, typo_switch,
+    with_alpha, FontPreset, Palette, ThemeKind,
 };
 use crate::visuals::{draw_mini_sparkline, draw_perf_plate, generate_perf_svg};
 use egui::{
@@ -903,7 +903,7 @@ impl eframe::App for TaskscopeApp {
                 Pos2::new(toast_x, screen.max.y - 66.0),
                 Vec2::new(galley.size().x + 24.0, 30.0),
             );
-            painter.rect(box_rect, Rounding::same(p.radius), bg, Stroke::new(1.0_f32, border));
+            painter.rect(box_rect.shrink(0.5), Rounding::same(p.radius), bg, Stroke::new(1.0_f32, border));
             painter.text(box_rect.center(), Align2::CENTER_CENTER, msg, font, fg);
         }
     }
@@ -930,9 +930,9 @@ impl TaskscopeApp {
 
         ui.horizontal_centered(|ui| {
             let (mr, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-            let mp = ui.painter_at(mr);
+            let mp = ui.painter();
             mp.rect_stroke(
-                mr,
+                mr.shrink(0.5),
                 Rounding::same(if p.is_fluent { 3.0 } else { 0.0 }),
                 Stroke::new(1.0_f32, p.rule_strong),
             );
@@ -1064,7 +1064,7 @@ impl TaskscopeApp {
             if resp.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            let painter = ui.painter_at(rect);
+            let painter = ui.painter();
             if active {
                 painter.rect_filled(rect, Rounding::same(p.radius), p.selected_row);
                 painter.rect_filled(
@@ -1109,7 +1109,7 @@ impl TaskscopeApp {
             if resp.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            let painter = ui.painter_at(rect);
+            let painter = ui.painter();
             if self.settings_open {
                 painter.rect_filled(rect, Rounding::same(p.radius), p.selected_row);
             } else if resp.hovered() {
@@ -1369,13 +1369,14 @@ impl TaskscopeApp {
                 let col_name_w = (avail_w - col_pid_w - col_cpu_w - col_mem_w - col_disk_w).max(110.0);
 
                 // Sticky Elevated Table Header Bar with Vertical Column Dividers
+                let inner_r = (p.card_radius - 1.0).max(0.0);
                 let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 30.0), Sense::hover());
-                let hp = ui.painter_at(hdr_rect);
+                let hp = ui.painter();
                 hp.rect_filled(
                     hdr_rect,
                     Rounding {
-                        nw: p.card_radius,
-                        ne: p.card_radius,
+                        nw: inner_r,
+                        ne: inner_r,
                         sw: 0.0,
                         se: 0.0,
                     },
@@ -2214,9 +2215,19 @@ impl TaskscopeApp {
                 let c_proc = (w * 0.22).clamp(100.0, 165.0);
                 let c_addr = ((w - c_proto - c_state - c_proc) * 0.5).max(90.0);
 
+                let inner_r = (p.card_radius - 1.0).max(0.0);
                 let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
-                let hp = ui.painter_at(hrect);
-                hp.rect_filled(hrect, Rounding::ZERO, p.table_header);
+                let hp = ui.painter();
+                hp.rect_filled(
+                    hrect,
+                    Rounding {
+                        nw: inner_r,
+                        ne: inner_r,
+                        sw: 0.0,
+                        se: 0.0,
+                    },
+                    p.table_header,
+                );
                 hp.line_segment([hrect.left_bottom(), hrect.right_bottom()], Stroke::new(1.0_f32, p.rule_strong));
                 let hcy = hrect.center().y;
                 let hf = if ja { FontId::proportional(10.5) } else { FontId::monospace(9.5) };
@@ -2312,23 +2323,10 @@ impl TaskscopeApp {
     }
 
     // -----------------------------------------------------------------------
-    // TAB 4: STARTUP APPS (Bordered DataGrid Table)
+    // TAB 4: STARTUP APPS (Crisp Left-Aligned Bordered DataGrid Table)
     // -----------------------------------------------------------------------
     fn render_startup_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
         let ja = self.ja();
-        ui.horizontal(|ui| {
-            section_heading(ui, "STARTUP", if ja { "スタートアップ アプリ一覧" } else { "Windows startup apps" }, p);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(
-                    TextEdit::singleline(&mut self.startup_query)
-                        .font(FontId::proportional(11.5))
-                        .desired_width(260.0)
-                        .hint_text(if ja { "スタートアップを検索..." } else { "Filter startup programs..." }),
-                );
-            });
-        });
-        ui.add_space(10.0);
-
         let entries = self
             .shared
             .lock()
@@ -2337,6 +2335,59 @@ impl TaskscopeApp {
         let q = self.startup_query.trim().to_lowercase();
         let masked = self.store.settings.privacy_mask;
 
+        let filtered: Vec<_> = entries
+            .iter()
+            .filter(|ent| {
+                if q.is_empty() {
+                    return true;
+                }
+                let src_loc = localize_startup_source(&ent.source, ja).to_lowercase();
+                ent.name.to_lowercase().contains(&q)
+                    || ent.command.to_lowercase().contains(&q)
+                    || ent.source.to_lowercase().contains(&q)
+                    || src_loc.contains(&q)
+            })
+            .collect();
+
+        ui.horizontal(|ui| {
+            section_heading(
+                ui,
+                "STARTUP",
+                if ja { "スタートアップ アプリ一覧" } else { "Windows startup apps" },
+                p,
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.startup_query)
+                        .font(FontId::proportional(11.5))
+                        .desired_width(260.0)
+                        .hint_text(if ja {
+                            "アプリ名・登録元・コマンドで検索..."
+                        } else {
+                            "Filter startup programs..."
+                        }),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(if ja {
+                        format!("{} / {} 件", filtered.len(), entries.len())
+                    } else {
+                        format!("{} / {} items", filtered.len(), entries.len())
+                    })
+                    .monospace()
+                    .size(9.5)
+                    .color(p.ink_dim),
+                );
+            });
+        });
+        ui.add_space(10.0);
+
+        enum StartupAction {
+            Copy(String, String),
+            Open(String),
+        }
+        let mut pending_act: Option<StartupAction> = None;
+
         egui::Frame::none()
             .fill(p.card)
             .stroke(Stroke::new(1.0_f32, p.hairline))
@@ -2344,63 +2395,205 @@ impl TaskscopeApp {
             .inner_margin(egui::Margin::same(1.0))
             .show(ui, |ui| {
                 let w = ui.available_width();
-                let c_name = 220.0_f32;
-                let c_src = 108.0_f32;
-                let c_act = 148.0_f32;
+                let c_name = (w * 0.23).clamp(180.0, 260.0);
+                let c_src = 166.0_f32;
+                let c_act = 128.0_f32;
                 let c_cmd = (w - c_name - c_src - c_act).max(160.0);
 
-                let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
-                let hp = ui.painter_at(hrect);
-                hp.rect_filled(hrect, Rounding::ZERO, p.table_header);
-                hp.line_segment([hrect.left_bottom(), hrect.right_bottom()], Stroke::new(1.0_f32, p.rule_strong));
+                let inner_r = (p.card_radius - 1.0).max(0.0);
+                let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
+                let hp = ui.painter();
+                hp.rect_filled(
+                    hrect,
+                    Rounding {
+                        nw: inner_r,
+                        ne: inner_r,
+                        sw: 0.0,
+                        se: 0.0,
+                    },
+                    p.table_header,
+                );
+                hp.line_segment(
+                    [hrect.left_bottom(), hrect.right_bottom()],
+                    Stroke::new(1.0_f32, p.rule_strong),
+                );
+
+                let hx_src = hrect.min.x + c_name;
+                let hx_cmd = hx_src + c_src;
+                let hx_act = hx_cmd + c_cmd;
+                for &vx in &[hx_src, hx_cmd, hx_act] {
+                    hp.line_segment(
+                        [Pos2::new(vx, hrect.min.y + 5.0), Pos2::new(vx, hrect.max.y - 5.0)],
+                        Stroke::new(1.0_f32, p.hairline),
+                    );
+                }
+
                 let hcy = hrect.center().y;
                 let hf = if ja { FontId::proportional(10.5) } else { FontId::monospace(9.5) };
-                hp.text(Pos2::new(hrect.min.x + 10.0, hcy), Align2::LEFT_CENTER, if ja { "アプリ名" } else { "NAME" }, hf.clone(), p.ink_dim);
-                hp.text(Pos2::new(hrect.min.x + c_name, hcy), Align2::LEFT_CENTER, if ja { "登録元" } else { "SOURCE" }, hf.clone(), p.ink_dim);
-                hp.text(Pos2::new(hrect.min.x + c_name + c_src, hcy), Align2::LEFT_CENTER, if ja { "実行コマンド" } else { "COMMAND" }, hf, p.ink_dim);
+                hp.text(
+                    Pos2::new(hrect.min.x + 12.0, hcy),
+                    Align2::LEFT_CENTER,
+                    if ja { "アプリ名" } else { "NAME" },
+                    hf.clone(),
+                    p.ink_dim,
+                );
+                hp.text(
+                    Pos2::new(hx_src + 10.0, hcy),
+                    Align2::LEFT_CENTER,
+                    if ja { "登録元" } else { "SOURCE" },
+                    hf.clone(),
+                    p.ink_dim,
+                );
+                hp.text(
+                    Pos2::new(hx_cmd + 10.0, hcy),
+                    Align2::LEFT_CENTER,
+                    if ja { "実行コマンド" } else { "COMMAND" },
+                    hf.clone(),
+                    p.ink_dim,
+                );
+                hp.text(
+                    Pos2::new(hx_act + 10.0, hcy),
+                    Align2::LEFT_CENTER,
+                    if ja { "操作" } else { "ACTIONS" },
+                    hf,
+                    p.ink_dim,
+                );
+
+                let row_h = 34.0_f32;
+                let vdiv = with_alpha(p.hairline, 110);
 
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for ent in entries {
-                            if !q.is_empty()
-                                && !ent.name.to_lowercase().contains(&q)
-                                && !ent.command.to_lowercase().contains(&q)
-                            {
-                                continue;
-                            }
+                    .show_rows(ui, row_h, filtered.len(), |ui, range| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for idx in range {
+                            let ent = filtered[idx];
                             let cmd_disp = mask_path(&ent.command, masked);
-                            egui::Frame::none()
-                                .inner_margin(egui::Margin::symmetric(8.0, 4.0))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.add_sized(
-                                            [c_name - 12.0, 26.0],
-                                            egui::Label::new(RichText::new(&ent.name).size(12.0).color(p.ink)).truncate(),
-                                        );
-                                        ui.add_sized(
-                                            [c_src - 8.0, 26.0],
-                                            egui::Label::new(RichText::new(&ent.source).monospace().size(9.5).color(p.ink_dim)).truncate(),
-                                        );
-                                        ui.add_sized(
-                                            [c_cmd - 12.0, 26.0],
-                                            egui::Label::new(RichText::new(&cmd_disp).monospace().size(10.5).color(p.ink_mid)).truncate(),
-                                        );
-                                        if action_btn(ui, if ja { "コピー" } else { "COPY" }, false, p) {
-                                            ctx.copy_text(ent.command.clone());
-                                            self.notify(format!("コピー完了 · {}", ent.name));
-                                        }
-                                        if action_btn(ui, if ja { "開く" } else { "DIR" }, false, p) {
-                                            if let Err(e) = open_file_location(&ent.command) {
-                                                self.notify(e);
-                                            }
-                                        }
-                                    });
-                                });
-                            rule(ui, p);
+                            let src_disp = localize_startup_source(&ent.source, ja);
+
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+
+                            let x0 = rect.min.x;
+                            let x1 = x0 + c_name;
+                            let x2 = x1 + c_src;
+                            let x3 = x2 + c_cmd;
+                            let cy = rect.center().y;
+
+                            let info_rect = Rect::from_min_max(rect.min, Pos2::new(x3, rect.max.y));
+                            let row_resp = ui.interact(
+                                info_rect,
+                                ui.id().with(("startup_row", idx)),
+                                Sense::click(),
+                            );
+
+                            let pt = ui.painter();
+                            if row_resp.hovered() || ui.rect_contains_pointer(rect) {
+                                pt.rect_filled(rect, Rounding::ZERO, p.hover);
+                            } else if idx % 2 == 1 {
+                                pt.rect_filled(rect, Rounding::ZERO, p.row_alt);
+                            }
+
+                            for &vx in &[x1, x2, x3] {
+                                pt.line_segment(
+                                    [Pos2::new(vx, rect.min.y), Pos2::new(vx, rect.max.y)],
+                                    Stroke::new(0.8_f32, vdiv),
+                                );
+                            }
+
+                            // Strictly LEFT-aligned clipped cells
+                            pt.with_clip_rect(Rect::from_min_max(
+                                Pos2::new(x0 + 12.0, rect.min.y),
+                                Pos2::new(x1 - 8.0, rect.max.y),
+                            ))
+                            .text(
+                                Pos2::new(x0 + 12.0, cy),
+                                Align2::LEFT_CENTER,
+                                &ent.name,
+                                FontId::proportional(12.0),
+                                p.ink,
+                            );
+
+                            pt.with_clip_rect(Rect::from_min_max(
+                                Pos2::new(x1 + 10.0, rect.min.y),
+                                Pos2::new(x2 - 8.0, rect.max.y),
+                            ))
+                            .text(
+                                Pos2::new(x1 + 10.0, cy),
+                                Align2::LEFT_CENTER,
+                                src_disp,
+                                if ja { FontId::proportional(11.0) } else { FontId::monospace(10.0) },
+                                p.ink_mid,
+                            );
+
+                            pt.with_clip_rect(Rect::from_min_max(
+                                Pos2::new(x2 + 10.0, rect.min.y),
+                                Pos2::new(x3 - 8.0, rect.max.y),
+                            ))
+                            .text(
+                                Pos2::new(x2 + 10.0, cy),
+                                Align2::LEFT_CENTER,
+                                &cmd_disp,
+                                FontId::monospace(10.5),
+                                p.ink_mid,
+                            );
+
+                            pt.line_segment(
+                                [rect.left_bottom(), rect.right_bottom()],
+                                Stroke::new(0.8_f32, with_alpha(p.hairline, 120)),
+                            );
+
+                            // Compact inline action buttons cleanly centered vertically
+                            let act_rect = Rect::from_min_max(
+                                Pos2::new(x3 + 8.0, rect.min.y),
+                                Pos2::new(rect.max.x - 8.0, rect.max.y),
+                            );
+                            let mut act_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(act_rect)
+                                    .layout(Layout::left_to_right(Align::Center)),
+                            );
+                            act_ui.spacing_mut().item_spacing.x = 6.0;
+                            if compact_btn(&mut act_ui, if ja { "コピー" } else { "COPY" }, p) {
+                                pending_act = Some(StartupAction::Copy(ent.name.clone(), ent.command.clone()));
+                            }
+                            if compact_btn(&mut act_ui, if ja { "開く" } else { "DIR" }, p) {
+                                pending_act = Some(StartupAction::Open(ent.command.clone()));
+                            }
+
+                            let cp_name = ent.name.clone();
+                            let cp_cmd = ent.command.clone();
+                            row_resp.on_hover_text(&cmd_disp).context_menu(|ui| {
+                                if ui.button(if ja { "コマンドをコピー" } else { "Copy command" }).clicked() {
+                                    pending_act = Some(StartupAction::Copy(cp_name.clone(), cp_cmd.clone()));
+                                    ui.close_menu();
+                                }
+                                if ui.button(if ja { "ファイルの場所を開く" } else { "Open file location" }).clicked() {
+                                    pending_act = Some(StartupAction::Open(cp_cmd.clone()));
+                                    ui.close_menu();
+                                }
+                            });
                         }
                     });
             });
+
+        if let Some(act) = pending_act {
+            match act {
+                StartupAction::Copy(name, cmd) => {
+                    ctx.copy_text(cmd);
+                    self.notify(if ja {
+                        format!("コピー完了 · {}", name)
+                    } else {
+                        format!("COPIED · {}", name)
+                    });
+                }
+                StartupAction::Open(cmd) => {
+                    if let Err(e) = open_file_location(&cmd) {
+                        self.notify(e);
+                    }
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2766,10 +2959,11 @@ fn section_heading(ui: &mut egui::Ui, mono_text: &str, fluent_text: &str, p: &Pa
 
 fn kpi_metric(ui: &mut egui::Ui, width: f32, label: &str, value: &str, ratio: f32, p: &Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::hover());
-    let pt = ui.painter_at(rect);
+    let pt = ui.painter();
+    let draw_rect = rect.shrink(0.5);
     let fill = if p.is_fluent { p.card } else { p.surface };
     let rad = Rounding::same(if p.is_fluent { p.card_radius } else { p.radius });
-    pt.rect(rect, rad, fill, Stroke::new(1.0_f32, p.hairline));
+    pt.rect(draw_rect, rad, fill, Stroke::new(1.0_f32, p.hairline));
 
     pt.text(
         Pos2::new(rect.min.x + 12.0, rect.min.y + 16.0),
@@ -2790,13 +2984,17 @@ fn kpi_metric(ui: &mut egui::Ui, width: f32, label: &str, value: &str, ratio: f3
         Pos2::new(rect.min.x + 12.0, rect.max.y - 11.0),
         Pos2::new(rect.max.x - 12.0, rect.max.y - 7.5),
     );
-    let brad = Rounding::same(if p.is_fluent { 1.75 } else { 0.0 });
+    let brad = Rounding::same(if p.is_fluent { bar.height() * 0.5 } else { 0.0 });
     pt.rect_filled(bar, brad, p.hairline);
-    pt.rect_filled(
-        Rect::from_min_size(bar.min, Vec2::new(bar.width() * ratio.clamp(0.0, 1.0), bar.height())),
-        brad,
-        p.accent,
-    );
+    let clamped = ratio.clamp(0.0, 1.0);
+    if clamped > 0.002 {
+        let fill_w = (bar.width() * clamped).max(if p.is_fluent { bar.height() } else { 1.0 });
+        pt.rect_filled(
+            Rect::from_min_size(bar.min, Vec2::new(fill_w.min(bar.width()), bar.height())),
+            brad,
+            p.accent,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2850,9 +3048,12 @@ fn setting_row(
     content: impl FnOnce(&mut egui::Ui),
 ) {
     ui.horizontal(|ui| {
-        ui.add_sized(
-            [110.0, 28.0],
-            egui::Label::new(RichText::new(label).size(11.5).color(p.ink_mid)),
+        ui.allocate_ui_with_layout(
+            Vec2::new(112.0, 28.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(RichText::new(label).size(11.5).color(p.ink_mid));
+            },
         );
         ui.horizontal_wrapped(content);
     });
@@ -2864,7 +3065,7 @@ fn window_ctrl_btn(ui: &mut egui::Ui, glyph: &str, is_close: bool, p: &Palette) 
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let painter = ui.painter_at(rect);
+    let painter = ui.painter();
     let (fill, fg) = if resp.hovered() {
         if is_close {
             (p.danger, p.accent_fg)
@@ -2874,9 +3075,18 @@ fn window_ctrl_btn(ui: &mut egui::Ui, glyph: &str, is_close: bool, p: &Palette) 
     } else {
         (Color32::TRANSPARENT, p.ink_mid)
     };
-    painter.rect_filled(rect, Rounding::same(p.radius), fill);
+    painter.rect_filled(rect.shrink(0.5), Rounding::same(p.radius), fill);
     painter.text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::monospace(12.0), fg);
     resp.clicked()
+}
+
+fn localize_startup_source(source: &str, ja: bool) -> &'static str {
+    match source {
+        "USER REG" => if ja { "ユーザー (レジストリ)" } else { "User Registry" },
+        "SYSTEM REG" => if ja { "システム (レジストリ)" } else { "System Registry" },
+        "STARTUP DIR" => if ja { "スタートアップ フォルダ" } else { "Startup Folder" },
+        _ => if ja { "その他" } else { "Other" },
+    }
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
