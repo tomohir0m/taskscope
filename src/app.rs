@@ -1,8 +1,10 @@
 use crate::monitor::{
-    format_duration, format_rate_kbs, kill_process_tree, kill_single_process, mask_path,
-    open_file_location, query_process_extra, resume_process, run_new_task, set_process_affinity,
-    set_process_priority, spawn_monitor_worker, suspend_process, trim_process_working_set,
-    MonitorShared, MonitorSnapshot, ProcessEntry, ProcessExtraDetails, ProcessPriority,
+    find_file_lockers, format_duration, format_rate_kbs, inspect_window_under_cursor,
+    is_left_mouse_down, is_picker_cancel_down, kill_process_tree, kill_single_process, mask_path,
+    open_file_location, query_process_extra, refresh_startup_entries, resume_process,
+    run_new_task, set_process_affinity, set_process_priority, set_startup_enabled,
+    spawn_monitor_worker, suspend_process, trim_process_working_set, FileLockerInfo, MonitorShared,
+    MonitorSnapshot, PickedWindowInfo, ProcessEntry, ProcessExtraDetails, ProcessPriority,
 };
 use crate::store::{Language, PerfVizMode, PersistedStore, RefreshRate};
 use crate::theme::{
@@ -109,6 +111,33 @@ enum NetStateFilter {
     Established,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupFilter {
+    All,
+    Enabled,
+    Disabled,
+}
+
+#[derive(Debug, Clone)]
+enum PickerStatus {
+    Idle,
+    Countdown {
+        remaining_ms: u64,
+        delay_secs: u64,
+    },
+    WaitingForClick {
+        preview: Option<PickedWindowInfo>,
+    },
+    Captured(PickedWindowInfo),
+    Cancelled,
+}
+
+struct PickerRuntime {
+    generation: u64,
+    status: PickerStatus,
+    just_captured: bool,
+}
+
 struct DisplayRow {
     pid: u32,
     name: String,
@@ -139,6 +168,17 @@ pub struct TaskscopeApp {
     run_cmd_input: String,
     focus_run_input: bool,
 
+    // File Lock Finder modal (Ctrl+L / Drag & Drop)
+    lock_finder_open: bool,
+    lock_path_input: String,
+    lock_results: Option<Result<Vec<FileLockerInfo>, String>>,
+    focus_lock_input: bool,
+
+    // Window Picker modal (Ctrl+Shift+W)
+    picker_open: bool,
+    picker_delay_secs: u64,
+    picker_runtime: Arc<Mutex<PickerRuntime>>,
+
     // Process state
     proc_view: ProcViewMode,
     proc_filter: ProcFilter,
@@ -159,6 +199,7 @@ pub struct TaskscopeApp {
     net_query: String,
     net_filter: NetStateFilter,
     startup_query: String,
+    startup_filter: StartupFilter,
 
     // Telemetry & feedback
     hover_telemetry: Option<String>,
@@ -191,6 +232,17 @@ impl TaskscopeApp {
             run_dialog_open: false,
             run_cmd_input: String::new(),
             focus_run_input: false,
+            lock_finder_open: false,
+            lock_path_input: String::new(),
+            lock_results: None,
+            focus_lock_input: false,
+            picker_open: false,
+            picker_delay_secs: 3,
+            picker_runtime: Arc::new(Mutex::new(PickerRuntime {
+                generation: 0,
+                status: PickerStatus::Idle,
+                just_captured: false,
+            })),
             proc_view: ProcViewMode::Flat,
             proc_filter: ProcFilter::All,
             sort_col: SortCol::Cpu,
@@ -206,9 +258,154 @@ impl TaskscopeApp {
             net_query: String::new(),
             net_filter: NetStateFilter::All,
             startup_query: String::new(),
+            startup_filter: StartupFilter::All,
             hover_telemetry: None,
             toast: None,
         }
+    }
+
+    fn cancel_window_picker(&mut self) {
+        if let Ok(mut rt) = self.picker_runtime.lock() {
+            rt.generation = rt.generation.wrapping_add(1);
+            rt.status = PickerStatus::Idle;
+            rt.just_captured = false;
+        }
+        self.picker_open = false;
+    }
+
+    fn start_window_picker(&mut self, ctx: &egui::Context, delay_secs: u64) {
+        self.picker_delay_secs = delay_secs;
+        self.picker_open = true;
+        self.settings_open = false;
+        self.run_dialog_open = false;
+        self.lock_finder_open = false;
+
+        let gen = {
+            let mut rt = self.picker_runtime.lock().unwrap();
+            rt.generation = rt.generation.wrapping_add(1);
+            rt.just_captured = false;
+            rt.status = if delay_secs > 0 {
+                PickerStatus::Countdown {
+                    remaining_ms: delay_secs * 1000,
+                    delay_secs,
+                }
+            } else {
+                PickerStatus::WaitingForClick { preview: None }
+            };
+            rt.generation
+        };
+
+        let runtime = Arc::clone(&self.picker_runtime);
+        let repaint_ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let total_ms = delay_secs * 1000;
+
+            // Phase 1: Countdown (lets user switch to target window or minimize Taskscope!)
+            if total_ms > 0 {
+                loop {
+                    let elapsed = start.elapsed().as_millis() as u64;
+                    if is_picker_cancel_down() {
+                        if let Ok(mut rt) = runtime.lock() {
+                            if rt.generation == gen {
+                                rt.status = PickerStatus::Cancelled;
+                            }
+                        }
+                        repaint_ctx.request_repaint();
+                        return;
+                    }
+                    if elapsed >= total_ms {
+                        break;
+                    }
+                    let rem = total_ms - elapsed;
+                    {
+                        let Ok(mut rt) = runtime.lock() else {
+                            return;
+                        };
+                        if rt.generation != gen {
+                            return;
+                        }
+                        rt.status = PickerStatus::Countdown {
+                            remaining_ms: rem,
+                            delay_secs,
+                        };
+                    }
+                    repaint_ctx.request_repaint();
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+            }
+
+            // Wait until mouse button is released if already held down
+            while is_left_mouse_down() {
+                if let Ok(rt) = runtime.lock() {
+                    if rt.generation != gen {
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+
+            // Phase 2: Wait for next left click anywhere on Windows
+            loop {
+                {
+                    let Ok(rt) = runtime.lock() else {
+                        return;
+                    };
+                    if rt.generation != gen {
+                        return;
+                    }
+                }
+
+                if is_picker_cancel_down() {
+                    if let Ok(mut rt) = runtime.lock() {
+                        if rt.generation == gen {
+                            rt.status = PickerStatus::Cancelled;
+                        }
+                    }
+                    repaint_ctx.request_repaint();
+                    return;
+                }
+
+                let under = inspect_window_under_cursor();
+                if is_left_mouse_down() {
+                    if let Some(info) = under {
+                        if let Ok(mut rt) = runtime.lock() {
+                            if rt.generation == gen {
+                                rt.status = PickerStatus::Captured(info);
+                                rt.just_captured = true;
+                            }
+                        }
+                        repaint_ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        repaint_ctx.send_viewport_cmd(ViewportCommand::Focus);
+                        repaint_ctx.request_repaint();
+                        return;
+                    }
+                } else {
+                    if let Ok(mut rt) = runtime.lock() {
+                        if rt.generation == gen {
+                            rt.status = PickerStatus::WaitingForClick { preview: under };
+                        }
+                    }
+                    repaint_ctx.request_repaint();
+                }
+
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+    }
+
+    fn run_lock_scan(&mut self) {
+        let target = self.lock_path_input.trim().to_string();
+        if target.is_empty() {
+            self.lock_results = Some(Err(if self.ja() {
+                "ファイルまたはフォルダを選択してください".into()
+            } else {
+                "Select a file or folder first".into()
+            }));
+            return;
+        }
+        self.lock_results = Some(find_file_lockers(&target));
     }
 
     fn ja(&self) -> bool {
@@ -776,16 +973,83 @@ impl eframe::App for TaskscopeApp {
         Self::handle_borderless_resize(ctx);
 
         let typing_in_text = ctx.wants_keyboard_input();
-        let any_modal = self.settings_open || self.run_dialog_open;
+        let any_modal =
+            self.settings_open || self.run_dialog_open || self.lock_finder_open || self.picker_open;
+
+        // Drag & Drop any file or folder onto Taskscope -> instant File Lock Finder scan!
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if let Some(first_path) = dropped.first() {
+            self.lock_path_input = first_path.display().to_string();
+            self.lock_finder_open = true;
+            self.settings_open = false;
+            self.run_dialog_open = false;
+            self.picker_open = false;
+            self.run_lock_scan();
+        }
+
+        // Poll Window Picker capture/cancel notifications from watcher thread
+        let mut captured_notify: Option<(u32, String)> = None;
+        let mut picker_cancelled = false;
+        if let Ok(mut rt) = self.picker_runtime.lock() {
+            if rt.just_captured {
+                rt.just_captured = false;
+                if let PickerStatus::Captured(ref info) = rt.status {
+                    captured_notify = Some((info.pid, info.proc_name.clone()));
+                }
+            } else if matches!(rt.status, PickerStatus::Cancelled) {
+                rt.status = PickerStatus::Idle;
+                picker_cancelled = true;
+            }
+        }
+        if let Some((cpid, cname)) = captured_notify {
+            self.selected_pid = Some(cpid);
+            self.picker_open = true;
+            self.notify(if self.ja() {
+                format!("ウィンドウ特定完了 · {} (PID {})", cname, cpid)
+            } else {
+                format!("CAPTURED · {} (PID {})", cname, cpid)
+            });
+        }
+        if picker_cancelled {
+            self.picker_open = false;
+            self.notify(if self.ja() {
+                "ウィンドウ特定をキャンセルしました"
+            } else {
+                "WINDOW PICKER CANCELLED"
+            });
+        }
 
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Comma)) {
             self.settings_open = !self.settings_open;
             self.run_dialog_open = false;
+            self.lock_finder_open = false;
+            if self.settings_open {
+                self.cancel_window_picker();
+            }
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::N)) {
             self.run_dialog_open = true;
             self.settings_open = false;
+            self.lock_finder_open = false;
+            self.cancel_window_picker();
             self.focus_run_input = true;
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::L)) {
+            self.lock_finder_open = true;
+            self.settings_open = false;
+            self.run_dialog_open = false;
+            self.cancel_window_picker();
+            self.focus_lock_input = true;
+        }
+        if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::W)) {
+            let d = self.picker_delay_secs;
+            self.start_window_picker(ctx, d);
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
             self.tab = ActiveTab::Processes;
@@ -794,6 +1058,8 @@ impl eframe::App for TaskscopeApp {
         if any_modal && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.settings_open = false;
             self.run_dialog_open = false;
+            self.lock_finder_open = false;
+            self.cancel_window_picker();
         }
         if ctx.input(|i| i.key_pressed(Key::F5)) {
             self.trigger_manual_refresh();
@@ -1011,6 +1277,12 @@ impl eframe::App for TaskscopeApp {
         if self.run_dialog_open {
             self.render_run_task_modal(ctx, &p);
         }
+        if self.lock_finder_open {
+            self.render_lock_finder_modal(ctx, &p);
+        }
+        if self.picker_open {
+            self.render_window_picker_modal(ctx, &p);
+        }
 
         // 6. Crisp Floating Toast (neutral high-contrast card, never washed blue!)
         if let Some((msg, _)) = &self.toast {
@@ -1171,7 +1443,23 @@ impl TaskscopeApp {
                 ui.add_space(4.0);
                 if typo_switch(ui, if ja { "+ 新規実行" } else { "+ RUN" }, self.run_dialog_open, p) {
                     self.run_dialog_open = true;
+                    self.settings_open = false;
+                    self.lock_finder_open = false;
+                    self.cancel_window_picker();
                     self.focus_run_input = true;
+                }
+                ui.add_space(4.0);
+                if typo_switch(ui, if ja { "ロック検索" } else { "LOCK FINDER" }, self.lock_finder_open, p) {
+                    self.lock_finder_open = true;
+                    self.settings_open = false;
+                    self.run_dialog_open = false;
+                    self.cancel_window_picker();
+                    self.focus_lock_input = true;
+                }
+                ui.add_space(4.0);
+                if typo_switch(ui, if ja { "ウィンドウ特定" } else { "PICK WINDOW" }, self.picker_open, p) {
+                    let delay = self.picker_delay_secs;
+                    self.start_window_picker(ctx, delay);
                 }
             });
         });
@@ -2606,7 +2894,7 @@ impl TaskscopeApp {
     }
 
     // -----------------------------------------------------------------------
-    // TAB 4: STARTUP APPS (Crisp Left-Aligned Bordered DataGrid Table)
+    // TAB 4: STARTUP APPS (Left-Aligned Bordered DataGrid + Enable/Disable Toggle)
     // -----------------------------------------------------------------------
     fn render_startup_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
         let ja = self.ja();
@@ -2621,6 +2909,14 @@ impl TaskscopeApp {
         let filtered: Vec<_> = entries
             .iter()
             .filter(|ent| {
+                let st_ok = match self.startup_filter {
+                    StartupFilter::All => true,
+                    StartupFilter::Enabled => ent.enabled,
+                    StartupFilter::Disabled => !ent.enabled,
+                };
+                if !st_ok {
+                    return false;
+                }
                 if q.is_empty() {
                     return true;
                 }
@@ -2639,11 +2935,21 @@ impl TaskscopeApp {
                 if ja { "スタートアップ アプリ一覧" } else { "Windows startup apps" },
                 p,
             );
+            ui.add_space(12.0);
+            for (lja, len, sf) in [
+                ("すべて", "ALL", StartupFilter::All),
+                ("有効", "ENABLED", StartupFilter::Enabled),
+                ("無効", "DISABLED", StartupFilter::Disabled),
+            ] {
+                if typo_switch(ui, if ja { lja } else { len }, self.startup_filter == sf, p) {
+                    self.startup_filter = sf;
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add(
                     TextEdit::singleline(&mut self.startup_query)
                         .font(FontId::proportional(11.5))
-                        .desired_width(260.0)
+                        .desired_width(240.0)
                         .hint_text(if ja {
                             "アプリ名・登録元・コマンドで検索..."
                         } else {
@@ -2666,6 +2972,7 @@ impl TaskscopeApp {
         ui.add_space(10.0);
 
         enum StartupAction {
+            Toggle(String, String, bool),
             Copy(String, String),
             Open(String),
         }
@@ -2678,10 +2985,11 @@ impl TaskscopeApp {
             .inner_margin(egui::Margin::same(1.0))
             .show(ui, |ui| {
                 let w = ui.available_width();
-                let c_name = (w * 0.23).clamp(180.0, 260.0);
-                let c_src = 166.0_f32;
+                let c_name = (w * 0.21).clamp(165.0, 240.0);
+                let c_status = 84.0_f32;
+                let c_src = 160.0_f32;
                 let c_act = 128.0_f32;
-                let c_cmd = (w - c_name - c_src - c_act).max(160.0);
+                let c_cmd = (w - c_name - c_status - c_src - c_act).max(150.0);
 
                 let inner_r = (p.card_radius - 1.0).max(0.0);
                 let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
@@ -2701,10 +3009,11 @@ impl TaskscopeApp {
                     Stroke::new(1.0_f32, p.rule_strong),
                 );
 
-                let hx_src = hrect.min.x + c_name;
+                let hx_status = hrect.min.x + c_name;
+                let hx_src = hx_status + c_status;
                 let hx_cmd = hx_src + c_src;
                 let hx_act = hx_cmd + c_cmd;
-                for &vx in &[hx_src, hx_cmd, hx_act] {
+                for &vx in &[hx_status, hx_src, hx_cmd, hx_act] {
                     hp.line_segment(
                         [Pos2::new(vx, hrect.min.y + 5.0), Pos2::new(vx, hrect.max.y - 5.0)],
                         Stroke::new(1.0_f32, p.hairline),
@@ -2717,6 +3026,13 @@ impl TaskscopeApp {
                     Pos2::new(hrect.min.x + 12.0, hcy),
                     Align2::LEFT_CENTER,
                     if ja { "アプリ名" } else { "NAME" },
+                    hf.clone(),
+                    p.ink_dim,
+                );
+                hp.text(
+                    Pos2::new(hx_status + 10.0, hcy),
+                    Align2::LEFT_CENTER,
+                    if ja { "状態" } else { "STATUS" },
                     hf.clone(),
                     p.ink_dim,
                 );
@@ -2758,43 +3074,51 @@ impl TaskscopeApp {
                                 ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
 
                             let x0 = rect.min.x;
-                            let x1 = x0 + c_name;
+                            let x_st = x0 + c_name;
+                            let x1 = x_st + c_status;
                             let x2 = x1 + c_src;
                             let x3 = x2 + c_cmd;
                             let cy = rect.center().y;
 
-                            let info_rect = Rect::from_min_max(rect.min, Pos2::new(x3, rect.max.y));
+                            // Interactive area excludes Status button & Action buttons so clicks never collide
+                            let name_info_rect = Rect::from_min_max(rect.min, Pos2::new(x_st, rect.max.y));
+                            let cmd_info_rect = Rect::from_min_max(Pos2::new(x1, rect.min.y), Pos2::new(x3, rect.max.y));
                             let row_resp = ui.interact(
-                                info_rect,
+                                cmd_info_rect,
                                 ui.id().with(("startup_row", idx)),
+                                Sense::click(),
+                            );
+                            let name_resp = ui.interact(
+                                name_info_rect,
+                                ui.id().with(("startup_name", idx)),
                                 Sense::click(),
                             );
 
                             let pt = ui.painter();
-                            if row_resp.hovered() || ui.rect_contains_pointer(rect) {
+                            if row_resp.hovered() || name_resp.hovered() || ui.rect_contains_pointer(rect) {
                                 pt.rect_filled(rect, Rounding::ZERO, p.hover);
                             } else if idx % 2 == 1 {
                                 pt.rect_filled(rect, Rounding::ZERO, p.row_alt);
                             }
 
-                            for &vx in &[x1, x2, x3] {
+                            for &vx in &[x_st, x1, x2, x3] {
                                 pt.line_segment(
                                     [Pos2::new(vx, rect.min.y), Pos2::new(vx, rect.max.y)],
                                     Stroke::new(0.8_f32, vdiv),
                                 );
                             }
 
-                            // Strictly LEFT-aligned clipped cells
+                            let name_col = if ent.enabled { p.ink } else { p.ink_dim };
                             pt.with_clip_rect(Rect::from_min_max(
                                 Pos2::new(x0 + 12.0, rect.min.y),
-                                Pos2::new(x1 - 8.0, rect.max.y),
+                                Pos2::new(x_st - 8.0, rect.max.y),
                             ))
                             .text(
                                 Pos2::new(x0 + 12.0, cy),
                                 Align2::LEFT_CENTER,
                                 &ent.name,
                                 FontId::proportional(12.0),
-                                p.ink,
+                                name_col,
                             );
 
                             pt.with_clip_rect(Rect::from_min_max(
@@ -2806,7 +3130,7 @@ impl TaskscopeApp {
                                 Align2::LEFT_CENTER,
                                 src_disp,
                                 if ja { FontId::proportional(11.0) } else { FontId::monospace(10.0) },
-                                p.ink_mid,
+                                if ent.enabled { p.ink_mid } else { p.ink_dim },
                             );
 
                             pt.with_clip_rect(Rect::from_min_max(
@@ -2818,13 +3142,31 @@ impl TaskscopeApp {
                                 Align2::LEFT_CENTER,
                                 &cmd_disp,
                                 FontId::monospace(10.5),
-                                p.ink_mid,
+                                if ent.enabled { p.ink_mid } else { p.ink_dim },
                             );
 
                             pt.line_segment(
                                 [rect.left_bottom(), rect.right_bottom()],
                                 Stroke::new(0.8_f32, with_alpha(p.hairline, 120)),
                             );
+
+                            // Interactive Enable/Disable toggle pill inside Status column
+                            let st_rect = Rect::from_min_max(
+                                Pos2::new(x_st + 8.0, rect.min.y),
+                                Pos2::new(x1 - 8.0, rect.max.y),
+                            );
+                            let mut st_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(st_rect)
+                                    .layout(Layout::left_to_right(Align::Center)),
+                            );
+                            if startup_status_pill(&mut st_ui, ent.enabled, ja, p) {
+                                pending_act = Some(StartupAction::Toggle(
+                                    ent.name.clone(),
+                                    ent.source.clone(),
+                                    !ent.enabled,
+                                ));
+                            }
 
                             // Compact inline action buttons cleanly centered vertically
                             let act_rect = Rect::from_min_max(
@@ -2845,23 +3187,70 @@ impl TaskscopeApp {
                             }
 
                             let cp_name = ent.name.clone();
+                            let cp_src = ent.source.clone();
                             let cp_cmd = ent.command.clone();
-                            row_resp.on_hover_text(&cmd_disp).context_menu(|ui| {
+                            let cp_en = ent.enabled;
+                            let ctx_fn = |ui: &mut egui::Ui, act: &mut Option<StartupAction>| {
+                                if ui.button(if cp_en {
+                                    if ja { "スタートアップを無効にする" } else { "Disable startup item" }
+                                } else if ja {
+                                    "スタートアップを有効にする"
+                                } else {
+                                    "Enable startup item"
+                                }).clicked() {
+                                    *act = Some(StartupAction::Toggle(cp_name.clone(), cp_src.clone(), !cp_en));
+                                    ui.close_menu();
+                                }
+                                ui.separator();
                                 if ui.button(if ja { "コマンドをコピー" } else { "Copy command" }).clicked() {
-                                    pending_act = Some(StartupAction::Copy(cp_name.clone(), cp_cmd.clone()));
+                                    *act = Some(StartupAction::Copy(cp_name.clone(), cp_cmd.clone()));
                                     ui.close_menu();
                                 }
                                 if ui.button(if ja { "ファイルの場所を開く" } else { "Open file location" }).clicked() {
-                                    pending_act = Some(StartupAction::Open(cp_cmd.clone()));
+                                    *act = Some(StartupAction::Open(cp_cmd.clone()));
                                     ui.close_menu();
                                 }
-                            });
+                            };
+                            row_resp.on_hover_text(&cmd_disp).context_menu(|ui| ctx_fn(ui, &mut pending_act));
+                            name_resp.context_menu(|ui| ctx_fn(ui, &mut pending_act));
                         }
                     });
             });
 
         if let Some(act) = pending_act {
             match act {
+                StartupAction::Toggle(name, src, next_en) => {
+                    match set_startup_enabled(&name, &src, next_en) {
+                        Ok(()) => {
+                            let updated = refresh_startup_entries();
+                            if let Ok(mut st) = self.shared.lock() {
+                                st.startup_entries = updated;
+                                st.push_alert(
+                                    "STARTUP",
+                                    format!(
+                                        "{} → {}",
+                                        name,
+                                        if next_en { "ENABLED" } else { "DISABLED" }
+                                    ),
+                                );
+                            }
+                            self.notify(if ja {
+                                format!(
+                                    "{} を{}にしました",
+                                    name,
+                                    if next_en { "有効" } else { "無効" }
+                                )
+                            } else {
+                                format!(
+                                    "{} · {}",
+                                    if next_en { "ENABLED" } else { "DISABLED" },
+                                    name
+                                )
+                            });
+                        }
+                        Err(e) => self.notify(e),
+                    }
+                }
                 StartupAction::Copy(name, cmd) => {
                     ctx.copy_text(cmd);
                     self.notify(if ja {
@@ -3041,6 +3430,525 @@ impl TaskscopeApp {
                         });
                     });
             });
+    }
+
+    // -----------------------------------------------------------------------
+    // FILE LOCK FINDER MODAL (Ctrl+L or Drag & Drop)
+    // -----------------------------------------------------------------------
+    fn render_lock_finder_modal(&mut self, ctx: &egui::Context, p: &Palette) {
+        let ja = self.ja();
+        let screen = ctx.screen_rect();
+
+        egui::Area::new(egui::Id::new("lock_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, Rounding::ZERO, with_alpha(p.canvas, 185));
+                if resp.clicked() {
+                    self.lock_finder_open = false;
+                }
+            });
+
+        let modal_w = 640.0_f32.min(screen.width() - 48.0);
+        let mut pending_jump: Option<u32> = None;
+        let mut pending_open: Option<String> = None;
+        let mut pending_kill: Option<(u32, String)> = None;
+        let mut trigger_scan = false;
+
+        egui::Area::new(egui::Id::new("lock_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0_f32, p.rule_strong))
+                    .rounding(Rounding::same(p.card_radius))
+                    .inner_margin(egui::Margin::same(22.0))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(if ja {
+                                    "ファイルロック犯人検索"
+                                } else {
+                                    "File lock finder"
+                                })
+                                .size(17.5)
+                                .strong()
+                                .color(p.ink),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if window_ctrl_btn(ui, "×", true, p) {
+                                    self.lock_finder_open = false;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(if ja {
+                                "削除・移動できないファイルやフォルダを使用中のプロセスを特定します（ウィンドウへ直接ドラッグ＆ドロップも可）。"
+                            } else {
+                                "Find processes locking a file or folder (you can also drag & drop onto the window)."
+                            })
+                            .size(11.0)
+                            .color(p.ink_mid),
+                        );
+
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            let input_w = (modal_w - 220.0).max(200.0);
+                            let resp = ui.add(
+                                TextEdit::singleline(&mut self.lock_path_input)
+                                    .font(FontId::monospace(11.5))
+                                    .desired_width(input_w)
+                                    .hint_text(if ja {
+                                        "ファイルまたはフォルダのパス..."
+                                    } else {
+                                        "File or folder path..."
+                                    }),
+                            );
+                            if self.focus_lock_input {
+                                resp.request_focus();
+                                self.focus_lock_input = false;
+                            }
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                trigger_scan = true;
+                            }
+                            if action_btn(ui, if ja { "ファイル" } else { "FILE" }, false, p) {
+                                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                    self.lock_path_input = path.display().to_string();
+                                    trigger_scan = true;
+                                }
+                            }
+                            if action_btn(ui, if ja { "フォルダ" } else { "FOLDER" }, false, p) {
+                                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                                    self.lock_path_input = path.display().to_string();
+                                    trigger_scan = true;
+                                }
+                            }
+                            if action_btn(ui, if ja { "検索" } else { "SCAN" }, true, p) {
+                                trigger_scan = true;
+                            }
+                        });
+
+                        ui.add_space(14.0);
+                        rule(ui, p);
+                        ui.add_space(10.0);
+
+                        match &self.lock_results {
+                            None => {
+                                ui.label(
+                                    RichText::new(if ja {
+                                        "対象を選択して「検索」を押してください。"
+                                    } else {
+                                        "Choose a file or folder and click SCAN."
+                                    })
+                                    .size(11.5)
+                                    .color(p.ink_dim),
+                                );
+                            }
+                            Some(Err(err)) => {
+                                ui.label(RichText::new(err).size(11.5).color(p.danger));
+                            }
+                            Some(Ok(list)) if list.is_empty() => {
+                                ui.label(
+                                    RichText::new(if ja {
+                                        "このファイル/フォルダをロックしているプロセスは見つかりませんでした。"
+                                    } else {
+                                        "No processes are currently locking this file or folder."
+                                    })
+                                    .size(12.0)
+                                    .color(p.ink),
+                                );
+                            }
+                            Some(Ok(list)) => {
+                                ui.label(
+                                    RichText::new(if ja {
+                                        format!("{} 件のプロセスがロックしています", list.len())
+                                    } else {
+                                        format!("{} locking process(es) found", list.len())
+                                    })
+                                    .size(11.5)
+                                    .strong()
+                                    .color(p.ink),
+                                );
+                                ui.add_space(8.0);
+
+                                egui::Frame::none()
+                                    .fill(p.card)
+                                    .stroke(Stroke::new(1.0_f32, p.hairline))
+                                    .rounding(Rounding::same(p.card_radius))
+                                    .inner_margin(egui::Margin::same(1.0))
+                                    .show(ui, |ui| {
+                                        let w = ui.available_width();
+                                        let c_proc = 155.0_f32;
+                                        let c_pid = 62.0_f32;
+                                        let c_act = 166.0_f32;
+                                        let c_path = (w - c_proc - c_pid - c_act).max(120.0);
+
+                                        let inner_r = (p.card_radius - 1.0).max(0.0);
+                                        let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
+                                        let hp = ui.painter();
+                                        hp.rect_filled(
+                                            hrect,
+                                            Rounding {
+                                                nw: inner_r,
+                                                ne: inner_r,
+                                                sw: 0.0,
+                                                se: 0.0,
+                                            },
+                                            p.table_header,
+                                        );
+                                        hp.line_segment(
+                                            [hrect.left_bottom(), hrect.right_bottom()],
+                                            Stroke::new(1.0_f32, p.rule_strong),
+                                        );
+                                        let hcy = hrect.center().y;
+                                        let hf = FontId::proportional(10.5);
+                                        hp.text(Pos2::new(hrect.min.x + 10.0, hcy), Align2::LEFT_CENTER, if ja { "プロセス名" } else { "PROCESS" }, hf.clone(), p.ink_dim);
+                                        hp.text(Pos2::new(hrect.min.x + c_proc + c_pid - 8.0, hcy), Align2::RIGHT_CENTER, "PID", hf.clone(), p.ink_dim);
+                                        hp.text(Pos2::new(hrect.min.x + c_proc + c_pid + 8.0, hcy), Align2::LEFT_CENTER, if ja { "実行ファイル" } else { "EXECUTABLE" }, hf.clone(), p.ink_dim);
+                                        hp.text(Pos2::new(hrect.min.x + c_proc + c_pid + c_path + 8.0, hcy), Align2::LEFT_CENTER, if ja { "操作" } else { "ACTIONS" }, hf, p.ink_dim);
+
+                                        let row_h = 32.0_f32;
+                                        let vdiv = with_alpha(p.hairline, 110);
+                                        ScrollArea::vertical()
+                                            .max_height(240.0)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                ui.spacing_mut().item_spacing.y = 0.0;
+                                                for (idx, item) in list.iter().enumerate() {
+                                                    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+                                                    let x0 = rect.min.x;
+                                                    let x1 = x0 + c_proc;
+                                                    let x2 = x1 + c_pid;
+                                                    let x3 = x2 + c_path;
+                                                    let cy = rect.center().y;
+
+                                                    let pt = ui.painter();
+                                                    if idx % 2 == 1 {
+                                                        pt.rect_filled(rect, Rounding::ZERO, p.row_alt);
+                                                    }
+                                                    for &vx in &[x1, x2, x3] {
+                                                        pt.line_segment([Pos2::new(vx, rect.min.y), Pos2::new(vx, rect.max.y)], Stroke::new(0.8_f32, vdiv));
+                                                    }
+                                                    let label_txt = if !item.service_name.is_empty() {
+                                                        format!("{} [{}]", item.proc_name, item.service_name)
+                                                    } else if !item.app_name.is_empty()
+                                                        && !item.app_name.eq_ignore_ascii_case(&item.proc_name)
+                                                    {
+                                                        format!("{} ({})", item.proc_name, item.app_name)
+                                                    } else {
+                                                        item.proc_name.clone()
+                                                    };
+                                                    pt.with_clip_rect(Rect::from_min_max(Pos2::new(x0 + 10.0, rect.min.y), Pos2::new(x1 - 6.0, rect.max.y)))
+                                                        .text(Pos2::new(x0 + 10.0, cy), Align2::LEFT_CENTER, label_txt, FontId::proportional(11.5), p.ink);
+                                                    pt.text(Pos2::new(x2 - 8.0, cy), Align2::RIGHT_CENTER, item.pid.to_string(), FontId::monospace(10.0), p.ink_dim);
+                                                    pt.with_clip_rect(Rect::from_min_max(Pos2::new(x2 + 8.0, rect.min.y), Pos2::new(x3 - 6.0, rect.max.y)))
+                                                        .text(Pos2::new(x2 + 8.0, cy), Align2::LEFT_CENTER, &item.exe_path, FontId::monospace(10.0), p.ink_mid);
+                                                    pt.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(0.8_f32, vdiv));
+
+                                                    let act_rect = Rect::from_min_max(Pos2::new(x3 + 6.0, rect.min.y), Pos2::new(rect.max.x - 6.0, rect.max.y));
+                                                    let mut act_ui = ui.new_child(
+                                                        egui::UiBuilder::new()
+                                                            .max_rect(act_rect)
+                                                            .layout(Layout::left_to_right(Align::Center)),
+                                                    );
+                                                    act_ui.spacing_mut().item_spacing.x = 5.0;
+                                                    if compact_btn(&mut act_ui, if ja { "表示" } else { "VIEW" }, p) {
+                                                        pending_jump = Some(item.pid);
+                                                    }
+                                                    if compact_btn(&mut act_ui, if ja { "場所" } else { "DIR" }, p) {
+                                                        pending_open = Some(item.exe_path.clone());
+                                                    }
+                                                    if compact_btn(&mut act_ui, if ja { "終了" } else { "END" }, p) {
+                                                        pending_kill = Some((item.pid, item.proc_name.clone()));
+                                                    }
+                                                }
+                                            });
+                                    });
+                            }
+                        }
+
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if action_btn(ui, if ja { "閉じる" } else { "CLOSE" }, false, p) {
+                                    self.lock_finder_open = false;
+                                }
+                            });
+                        });
+                    });
+            });
+
+        if trigger_scan {
+            self.run_lock_scan();
+        }
+        if let Some(pid) = pending_jump {
+            self.selected_pid = Some(pid);
+            self.tab = ActiveTab::Processes;
+            self.lock_finder_open = false;
+            self.notify(format!("PID {} を表示しました", pid));
+        }
+        if let Some(path) = pending_open {
+            if let Err(e) = open_file_location(&path) {
+                self.notify(e);
+            }
+        }
+        if let Some((pid, name)) = pending_kill {
+            self.execute_end_task(pid, &name);
+            std::thread::sleep(Duration::from_millis(120));
+            self.run_lock_scan();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // WINDOW PICKER MODAL (Countdown -> Click Any Window -> Source File)
+    // -----------------------------------------------------------------------
+    fn render_window_picker_modal(&mut self, ctx: &egui::Context, p: &Palette) {
+        let ja = self.ja();
+        let screen = ctx.screen_rect();
+        let status = self
+            .picker_runtime
+            .lock()
+            .map(|r| r.status.clone())
+            .unwrap_or(PickerStatus::Idle);
+
+        egui::Area::new(egui::Id::new("picker_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, Rounding::ZERO, with_alpha(p.canvas, 175));
+                if resp.clicked() && matches!(status, PickerStatus::Captured(_) | PickerStatus::Idle) {
+                    self.cancel_window_picker();
+                }
+            });
+
+        let modal_w = 540.0_f32.min(screen.width() - 48.0);
+        let mut restart_delay: Option<u64> = None;
+        let mut do_cancel = false;
+        let mut do_open_path: Option<String> = None;
+        let mut do_copy_path: Option<String> = None;
+        let mut do_jump_pid: Option<u32> = None;
+        let mut do_kill: Option<(u32, String)> = None;
+
+        egui::Area::new(egui::Id::new("picker_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0_f32, p.rule_strong))
+                    .rounding(Rounding::same(p.card_radius))
+                    .inner_margin(egui::Margin::same(22.0))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(if ja {
+                                    "ウィンドウからプロセス元ファイルを特定"
+                                } else {
+                                    "Identify window source file"
+                                })
+                                .size(17.0)
+                                .strong()
+                                .color(p.ink),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if window_ctrl_btn(ui, "×", true, p) {
+                                    do_cancel = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(10.0);
+                        rule(ui, p);
+                        ui.add_space(14.0);
+
+                        match &status {
+                            PickerStatus::Countdown {
+                                remaining_ms,
+                                delay_secs,
+                            } => {
+                                let rem_secs = (*remaining_ms as f32) / 1000.0;
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("{:.1} s", rem_secs))
+                                            .monospace()
+                                            .size(34.0)
+                                            .strong()
+                                            .color(p.accent),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(if ja {
+                                            "カウント後にクリック待機へ切り替わります。対象ウィンドウを前面に出してお待ちください。"
+                                        } else {
+                                            "Switch to your target window now. Click capture arms when countdown ends."
+                                        })
+                                        .size(11.5)
+                                        .color(p.ink),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(if ja {
+                                            "（このアプリを最小化しても自動で検知して復帰します / Esc でキャンセル）"
+                                        } else {
+                                            "(Works even if Taskscope is minimized · Press Esc to cancel)"
+                                        })
+                                        .size(10.5)
+                                        .color(p.ink_dim),
+                                    );
+                                });
+                                ui.add_space(12.0);
+                                let total = (*delay_secs as f32 * 1000.0).max(1.0);
+                                let prog = (1.0 - (*remaining_ms as f32 / total)).clamp(0.0, 1.0);
+                                let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), Sense::hover());
+                                let brad = Rounding::same(if p.is_fluent { 2.5 } else { 0.0 });
+                                ui.painter().rect_filled(bar_rect, brad, p.hairline);
+                                ui.painter().rect_filled(
+                                    Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * prog, bar_rect.height())),
+                                    brad,
+                                    p.accent,
+                                );
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(if ja { "待機秒数:" } else { "Delay:" }).size(11.0).color(p.ink_dim));
+                                    for (lbl, d) in [(if ja { "すぐ" } else { "Now" }, 0u64), ("3s", 3), ("5s", 5)] {
+                                        if toggle_btn(ui, lbl, self.picker_delay_secs == d, p) {
+                                            restart_delay = Some(d);
+                                        }
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if action_btn(ui, if ja { "キャンセル" } else { "CANCEL" }, false, p) {
+                                            do_cancel = true;
+                                        }
+                                    });
+                                });
+                            }
+                            PickerStatus::WaitingForClick { preview } => {
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new(if ja {
+                                            "クリック待機中 — 調べたいウィンドウをクリックしてください"
+                                        } else {
+                                            "ARMED — Click any window on screen to inspect its source file"
+                                        })
+                                        .size(13.5)
+                                        .strong()
+                                        .color(p.accent),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(if ja {
+                                            "右クリック または Esc キーで中止できます"
+                                        } else {
+                                            "Right-click or press Esc to cancel"
+                                        })
+                                        .size(10.5)
+                                        .color(p.ink_dim),
+                                    );
+                                });
+                                ui.add_space(12.0);
+                                adaptive_section_frame(p).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    if let Some(prev) = preview {
+                                        catalog_row(ui, if ja { "カーソル下" } else { "HOVER" }, &format!("{} (PID {})", prev.proc_name, prev.pid), false, p);
+                                        let ttl = if prev.window_title.is_empty() { "—" } else { &prev.window_title };
+                                        catalog_row(ui, if ja { "タイトル" } else { "TITLE" }, ttl, false, p);
+                                        catalog_row(ui, if ja { "元ファイル" } else { "FILE" }, &prev.exe_path, false, p);
+                                    } else {
+                                        ui.label(RichText::new("...").size(11.0).color(p.ink_dim));
+                                    }
+                                });
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if action_btn(ui, if ja { "キャンセル" } else { "CANCEL" }, false, p) {
+                                            do_cancel = true;
+                                        }
+                                    });
+                                });
+                            }
+                            PickerStatus::Captured(info) => {
+                                let masked = self.store.settings.privacy_mask;
+                                let exe_disp = mask_path(&info.exe_path, masked);
+                                let title_disp = if info.window_title.is_empty() {
+                                    "—".to_string()
+                                } else {
+                                    info.window_title.clone()
+                                };
+
+                                adaptive_section_frame(p).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    catalog_row(ui, if ja { "プロセス名" } else { "PROCESS" }, &info.proc_name, false, p);
+                                    catalog_row(ui, "PID", &info.pid.to_string(), false, p);
+                                    catalog_row(ui, if ja { "ウィンドウ" } else { "WINDOW" }, &title_disp, false, p);
+                                    if catalog_row(ui, if ja { "元ファイル" } else { "SOURCE FILE" }, &exe_disp, true, p) {
+                                        do_copy_path = Some(info.exe_path.clone());
+                                    }
+                                });
+
+                                ui.add_space(14.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if action_btn(ui, if ja { "ファイルの場所を開く" } else { "OPEN LOCATION" }, true, p) {
+                                        do_open_path = Some(info.exe_path.clone());
+                                    }
+                                    if action_btn(ui, if ja { "パスをコピー" } else { "COPY PATH" }, false, p) {
+                                        do_copy_path = Some(info.exe_path.clone());
+                                    }
+                                    if action_btn(ui, if ja { "プロセスを表示" } else { "INSPECT" }, false, p) {
+                                        do_jump_pid = Some(info.pid);
+                                    }
+                                    if action_btn(ui, if ja { "もう一度 (3秒後)" } else { "PICK AGAIN (3s)" }, false, p) {
+                                        restart_delay = Some(3);
+                                    }
+                                    if danger_btn(ui, if ja { "タスク終了" } else { "END TASK" }, false, p) {
+                                        do_kill = Some((info.pid, info.proc_name.clone()));
+                                    }
+                                });
+                            }
+                            PickerStatus::Idle | PickerStatus::Cancelled => {
+                                ui.horizontal(|ui| {
+                                    if action_btn(ui, if ja { "3秒後に開始" } else { "START (3s)" }, true, p) {
+                                        restart_delay = Some(3);
+                                    }
+                                    if action_btn(ui, if ja { "閉じる" } else { "CLOSE" }, false, p) {
+                                        do_cancel = true;
+                                    }
+                                });
+                            }
+                        }
+                    });
+            });
+
+        if do_cancel {
+            self.cancel_window_picker();
+        } else if let Some(d) = restart_delay {
+            self.start_window_picker(ctx, d);
+        }
+        if let Some(path) = do_open_path {
+            if let Err(e) = open_file_location(&path) {
+                self.notify(e);
+            }
+        }
+        if let Some(path) = do_copy_path {
+            ctx.copy_text(path);
+            self.notify(if ja { "実行パスをコピーしました" } else { "COPIED PATH" });
+        }
+        if let Some(pid) = do_jump_pid {
+            self.selected_pid = Some(pid);
+            self.tab = ActiveTab::Processes;
+            self.cancel_window_picker();
+        }
+        if let Some((pid, name)) = do_kill {
+            self.execute_end_task(pid, &name);
+            self.cancel_window_picker();
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -3408,6 +4316,44 @@ fn draw_inline_badge(
     );
     painter.text(brect.center(), Align2::CENTER_CENTER, text, font, fg);
     brect.max.x + 4.0
+}
+
+fn startup_status_pill(ui: &mut egui::Ui, enabled: bool, ja: bool, p: &Palette) -> bool {
+    let label = if enabled {
+        if ja { "● 有効" } else { "● ON" }
+    } else if ja {
+        "○ 無効"
+    } else {
+        "○ OFF"
+    };
+    let font = if p.is_fluent {
+        FontId::proportional(10.5)
+    } else {
+        FontId::monospace(9.5)
+    };
+    let desired = Vec2::new(66.0, 22.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let painter = ui.painter();
+    let draw_rect = rect.shrink(0.5);
+    let (fill, border, fg) = if enabled {
+        (
+            if resp.hovered() { p.control_hover } else { p.selected_row },
+            if p.is_fluent { p.accent } else { p.rule_strong },
+            p.ink,
+        )
+    } else {
+        (
+            if resp.hovered() { p.control_hover } else { p.control_bg },
+            p.hairline,
+            p.ink_dim,
+        )
+    };
+    painter.rect(draw_rect, Rounding::same(p.radius), fill, Stroke::new(1.0_f32, border));
+    painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+    resp.clicked()
 }
 
 fn localize_startup_source(source: &str, ja: bool) -> &'static str {

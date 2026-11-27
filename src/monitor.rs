@@ -113,6 +113,31 @@ mod win_proc {
         ) -> i32;
         fn SetProcessAffinityMask(handle: *mut c_void, proc_mask: usize) -> i32;
         fn SetProcessWorkingSetSize(handle: *mut c_void, min_size: usize, max_size: usize) -> i32;
+        fn QueryFullProcessImageNameW(
+            handle: *mut c_void,
+            flags: u32,
+            exe_name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+    }
+
+    pub fn query_image_path(pid: u32) -> Option<String> {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let mut buf = vec![0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+            CloseHandle(h);
+            if ok != 0 && len > 0 {
+                let s = String::from_utf16_lossy(&buf[..len as usize]);
+                Some(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
+            } else {
+                None
+            }
+        }
     }
 
     #[link(name = "ntdll")]
@@ -242,6 +267,594 @@ mod win_proc {
 
 pub fn trim_process_working_set(pid: u32) -> Result<(), String> {
     win_proc::trim_working_set(pid)
+}
+
+pub fn query_process_image_path(pid: u32) -> Option<String> {
+    win_proc::query_image_path(pid)
+}
+
+// ---------------------------------------------------------------------------
+// File Lock Finder (Windows Restart Manager API — rstrtmgr.dll)
+// ---------------------------------------------------------------------------
+#[derive(Debug, Clone)]
+pub struct FileLockerInfo {
+    pub pid: u32,
+    pub app_name: String,
+    pub proc_name: String,
+    pub exe_path: String,
+    pub service_name: String,
+}
+
+#[cfg(windows)]
+mod win_lock {
+    use super::{query_process_image_path, FileLockerInfo};
+    use std::collections::{HashMap, VecDeque};
+    use std::ffi::c_void;
+    use std::path::{Path, PathBuf};
+
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_MORE_DATA: u32 = 234;
+    const CCH_RM_SESSION_KEY: usize = 32;
+    const CCH_RM_MAX_APP_NAME: usize = 255;
+    const CCH_RM_MAX_SVC_NAME: usize = 63;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct RmUniqueProcess {
+        pid: u32,
+        start_time: FileTime,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RmProcessInfo {
+        process: RmUniqueProcess,
+        str_app_name: [u16; CCH_RM_MAX_APP_NAME + 1],
+        str_service_short_name: [u16; CCH_RM_MAX_SVC_NAME + 1],
+        application_type: u32,
+        app_status: u32,
+        ts_session_id: u32,
+        b_restartable: i32,
+    }
+
+    impl Default for RmProcessInfo {
+        fn default() -> Self {
+            Self {
+                process: RmUniqueProcess::default(),
+                str_app_name: [0; CCH_RM_MAX_APP_NAME + 1],
+                str_service_short_name: [0; CCH_RM_MAX_SVC_NAME + 1],
+                application_type: 0,
+                app_status: 0,
+                ts_session_id: 0,
+                b_restartable: 0,
+            }
+        }
+    }
+
+    #[link(name = "rstrtmgr")]
+    extern "system" {
+        fn RmStartSession(
+            session_handle: *mut u32,
+            session_flags: u32,
+            session_key: *mut u16,
+        ) -> u32;
+        fn RmRegisterResources(
+            session_handle: u32,
+            n_files: u32,
+            file_names: *const *const u16,
+            n_applications: u32,
+            applications: *const c_void,
+            n_services: u32,
+            service_names: *const *const u16,
+        ) -> u32;
+        fn RmGetList(
+            session_handle: u32,
+            proc_info_needed: *mut u32,
+            proc_info: *mut u32,
+            affected_apps: *mut RmProcessInfo,
+            reboot_reasons: *mut u32,
+        ) -> u32;
+        fn RmEndSession(session_handle: u32) -> u32;
+    }
+
+    fn utf16_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn from_utf16_z(slice: &[u16]) -> String {
+        let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        String::from_utf16_lossy(&slice[..len])
+    }
+
+    fn collect_target_files(target: &Path) -> Vec<PathBuf> {
+        if target.is_file() {
+            return vec![target.to_path_buf()];
+        }
+        let mut out = Vec::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(target.to_path_buf());
+        while let Some(dir) = queue.pop_front() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file() {
+                    out.push(p);
+                    if out.len() >= 240 {
+                        return out;
+                    }
+                } else if p.is_dir() && queue.len() < 80 {
+                    queue.push_back(p);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn find_lockers(target_path: &str) -> Result<Vec<FileLockerInfo>, String> {
+        let cleaned = super::normalize_win_path(&super::expand_env_vars(target_path));
+        if cleaned.is_empty() {
+            return Err("ファイルまたはフォルダのパスを指定してください".into());
+        }
+        let target = Path::new(&cleaned);
+        if !target.exists() {
+            return Err(format!("パスが見つかりません: {}", cleaned));
+        }
+
+        let files = collect_target_files(target);
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut found: HashMap<u32, FileLockerInfo> = HashMap::new();
+
+        for chunk in files.chunks(64) {
+            let mut session: u32 = 0;
+            let mut key = [0u16; CCH_RM_SESSION_KEY + 1];
+            let rc = unsafe { RmStartSession(&mut session, 0, key.as_mut_ptr()) };
+            if rc != ERROR_SUCCESS {
+                return Err(format!("Restart Manager 開始失敗 (code {})", rc));
+            }
+
+            let wide_paths: Vec<Vec<u16>> = chunk
+                .iter()
+                .map(|p| utf16_z(&p.display().to_string()))
+                .collect();
+            let ptrs: Vec<*const u16> = wide_paths.iter().map(|v| v.as_ptr()).collect();
+
+            let reg_rc = unsafe {
+                RmRegisterResources(
+                    session,
+                    ptrs.len() as u32,
+                    ptrs.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+
+            if reg_rc == ERROR_SUCCESS {
+                let mut needed: u32 = 0;
+                let mut count: u32 = 0;
+                let mut reason: u32 = 0;
+                let list_rc = unsafe {
+                    RmGetList(
+                        session,
+                        &mut needed,
+                        &mut count,
+                        std::ptr::null_mut(),
+                        &mut reason,
+                    )
+                };
+                if list_rc == ERROR_MORE_DATA && needed > 0 {
+                    let mut buf = vec![RmProcessInfo::default(); (needed as usize) + 8];
+                    let mut cap = buf.len() as u32;
+                    let list_rc2 = unsafe {
+                        RmGetList(
+                            session,
+                            &mut needed,
+                            &mut cap,
+                            buf.as_mut_ptr(),
+                            &mut reason,
+                        )
+                    };
+                    if list_rc2 == ERROR_SUCCESS {
+                        for item in buf.iter().take(cap as usize) {
+                            let pid = item.process.pid;
+                            let app_name = from_utf16_z(&item.str_app_name);
+                            let service_name = from_utf16_z(&item.str_service_short_name);
+                            let exe_path = query_process_image_path(pid).unwrap_or_else(|| "—".into());
+                            let proc_name = Path::new(&exe_path)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .filter(|s| !s.is_empty() && s != "—")
+                                .unwrap_or_else(|| {
+                                    if app_name.is_empty() {
+                                        format!("PID {}", pid)
+                                    } else {
+                                        app_name.clone()
+                                    }
+                                });
+                            found.entry(pid).or_insert(FileLockerInfo {
+                                pid,
+                                app_name,
+                                proc_name,
+                                exe_path,
+                                service_name,
+                            });
+                        }
+                    }
+                }
+            }
+
+            unsafe {
+                RmEndSession(session);
+            }
+        }
+
+        let mut list: Vec<FileLockerInfo> = found.into_values().collect();
+        list.sort_by(|a, b| a.proc_name.to_lowercase().cmp(&b.proc_name.to_lowercase()).then_with(|| a.pid.cmp(&b.pid)));
+        Ok(list)
+    }
+}
+
+pub fn find_file_lockers(target_path: &str) -> Result<Vec<FileLockerInfo>, String> {
+    win_lock::find_lockers(target_path)
+}
+
+// ---------------------------------------------------------------------------
+// Native Windows Window Picker (user32.dll)
+// ---------------------------------------------------------------------------
+#[derive(Debug, Clone)]
+pub struct PickedWindowInfo {
+    pub pid: u32,
+    pub proc_name: String,
+    pub exe_path: String,
+    pub window_title: String,
+}
+
+#[cfg(windows)]
+mod win_picker {
+    use super::{query_process_image_path, PickedWindowInfo};
+    use std::path::Path;
+
+    const GA_ROOT: u32 = 2;
+    const VK_LBUTTON: i32 = 0x01;
+    const VK_RBUTTON: i32 = 0x02;
+    const VK_ESCAPE: i32 = 0x1B;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetCursorPos(pt: *mut Point) -> i32;
+        fn WindowFromPoint(pt: Point) -> isize;
+        fn GetAncestor(hwnd: isize, flags: u32) -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn GetWindowTextW(hwnd: isize, out_str: *mut u16, max_count: i32) -> i32;
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+    }
+
+    pub fn is_left_down() -> bool {
+        unsafe { ((GetAsyncKeyState(VK_LBUTTON) as u16) & 0x8000) != 0 }
+    }
+
+    pub fn is_cancel_down() -> bool {
+        unsafe {
+            (((GetAsyncKeyState(VK_RBUTTON) as u16) & 0x8000) != 0)
+                || (((GetAsyncKeyState(VK_ESCAPE) as u16) & 0x8000) != 0)
+        }
+    }
+
+    pub fn inspect_under_cursor() -> Option<PickedWindowInfo> {
+        unsafe {
+            let mut pt = Point::default();
+            if GetCursorPos(&mut pt) == 0 {
+                return None;
+            }
+            let hwnd = WindowFromPoint(pt);
+            if hwnd == 0 {
+                return None;
+            }
+            let root = GetAncestor(hwnd, GA_ROOT);
+            let target = if root != 0 { root } else { hwnd };
+
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(target, &mut pid);
+            if pid == 0 {
+                GetWindowThreadProcessId(hwnd, &mut pid);
+            }
+            if pid == 0 {
+                return None;
+            }
+
+            let mut title_buf = vec![0u16; 256];
+            let tlen = GetWindowTextW(target, title_buf.as_mut_ptr(), title_buf.len() as i32);
+            let window_title = if tlen > 0 {
+                String::from_utf16_lossy(&title_buf[..tlen as usize])
+            } else {
+                String::new()
+            };
+
+            let exe_path = query_process_image_path(pid).unwrap_or_else(|| "—".into());
+            let proc_name = Path::new(&exe_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty() && s != "—")
+                .unwrap_or_else(|| format!("PID {}", pid));
+
+            Some(PickedWindowInfo {
+                pid,
+                proc_name,
+                exe_path,
+                window_title,
+            })
+        }
+    }
+}
+
+pub fn inspect_window_under_cursor() -> Option<PickedWindowInfo> {
+    win_picker::inspect_under_cursor()
+}
+
+pub fn is_left_mouse_down() -> bool {
+    win_picker::is_left_down()
+}
+
+pub fn is_picker_cancel_down() -> bool {
+    win_picker::is_cancel_down()
+}
+
+// ---------------------------------------------------------------------------
+// Native Windows Startup Registry & StartupApproved Toggle (advapi32.dll)
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+mod win_startup {
+    use std::ffi::c_void;
+
+    // Sign-extended 32-bit predefined HKEY handles on Win64
+    pub const HKEY_CURRENT_USER: isize = (-2147483647i32) as isize;
+    pub const HKEY_LOCAL_MACHINE: isize = (-2147483646i32) as isize;
+
+    const KEY_READ: u32 = 0x20019;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const REG_BINARY: u32 = 3;
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_NO_MORE_ITEMS: u32 = 259;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            subkey: *const u16,
+            options: u32,
+            sam: u32,
+            out_key: *mut isize,
+        ) -> u32;
+        fn RegCreateKeyExW(
+            hkey: isize,
+            subkey: *const u16,
+            reserved: u32,
+            class: *const u16,
+            options: u32,
+            sam: u32,
+            sec_attr: *const c_void,
+            out_key: *mut isize,
+            disposition: *mut u32,
+        ) -> u32;
+        fn RegEnumValueW(
+            hkey: isize,
+            index: u32,
+            value_name: *mut u16,
+            value_name_len: *mut u32,
+            reserved: *mut u32,
+            val_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> u32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: *mut u32,
+            val_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> u32;
+        fn RegSetValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: u32,
+            val_type: u32,
+            data: *const u8,
+            data_len: u32,
+        ) -> u32;
+        fn RegCloseKey(hkey: isize) -> u32;
+    }
+
+    fn utf16_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn enum_run_key(root: isize, subkey: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let sub_w = utf16_z(subkey);
+        let mut hk: isize = 0;
+        let rc = unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hk) };
+        if rc != ERROR_SUCCESS {
+            return out;
+        }
+        let mut idx: u32 = 0;
+        loop {
+            let mut name_buf = vec![0u16; 512];
+            let mut name_len = name_buf.len() as u32;
+            let mut data_buf = vec![0u8; 4096];
+            let mut data_len = data_buf.len() as u32;
+            let mut vtype: u32 = 0;
+            let erc = unsafe {
+                RegEnumValueW(
+                    hk,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    &mut vtype,
+                    data_buf.as_mut_ptr(),
+                    &mut data_len,
+                )
+            };
+            if erc == ERROR_NO_MORE_ITEMS || erc != ERROR_SUCCESS {
+                break;
+            }
+            if (vtype == REG_SZ || vtype == REG_EXPAND_SZ) && name_len > 0 && data_len >= 2 {
+                let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                let u16_count = (data_len as usize) / 2;
+                let mut u16s = Vec::with_capacity(u16_count);
+                for c in data_buf[..(u16_count * 2)].chunks_exact(2) {
+                    u16s.push(u16::from_le_bytes([c[0], c[1]]));
+                }
+                let trim_len = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+                let cmd = String::from_utf16_lossy(&u16s[..trim_len]).trim().to_string();
+                if !name.is_empty() && !cmd.is_empty() {
+                    out.push((name, cmd));
+                }
+            }
+            idx += 1;
+        }
+        unsafe {
+            RegCloseKey(hk);
+        }
+        out
+    }
+
+    fn approved_location(source: &str) -> Option<(isize, &'static str)> {
+        match source {
+            "USER REG" => Some((
+                HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+            )),
+            "SYSTEM REG" => Some((
+                HKEY_LOCAL_MACHINE,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+            )),
+            "STARTUP DIR" => Some((
+                HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder",
+            )),
+            _ => None,
+        }
+    }
+
+    pub fn is_entry_enabled(name: &str, source: &str) -> bool {
+        let Some((root, subkey)) = approved_location(source) else {
+            return true;
+        };
+        let sub_w = utf16_z(subkey);
+        let mut hk: isize = 0;
+        let rc = unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hk) };
+        if rc != ERROR_SUCCESS {
+            return true;
+        }
+        let val_w = utf16_z(name);
+        let mut data = [0u8; 32];
+        let mut data_len = data.len() as u32;
+        let mut vtype: u32 = 0;
+        let qrc = unsafe {
+            RegQueryValueExW(
+                hk,
+                val_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut vtype,
+                data.as_mut_ptr(),
+                &mut data_len,
+            )
+        };
+        unsafe {
+            RegCloseKey(hk);
+        }
+        if qrc == ERROR_SUCCESS && vtype == REG_BINARY && data_len >= 1 {
+            // Official Windows Task Manager convention: odd first byte (e.g. 0x03) = disabled, even (0x02/0x00) = enabled
+            (data[0] & 1) == 0
+        } else {
+            true
+        }
+    }
+
+    pub fn set_entry_enabled(name: &str, source: &str, enabled: bool) -> Result<(), String> {
+        let Some((root, subkey)) = approved_location(source) else {
+            return Err("未対応の登録元です".into());
+        };
+        let sub_w = utf16_z(subkey);
+        let mut hk: isize = 0;
+        let mut disp: u32 = 0;
+        let rc = unsafe {
+            RegCreateKeyExW(
+                root,
+                sub_w.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut hk,
+                &mut disp,
+            )
+        };
+        if rc == ERROR_ACCESS_DENIED {
+            return Err("システム項目を変更するには管理者権限で実行してください".into());
+        }
+        if rc != ERROR_SUCCESS {
+            return Err(format!("レジストリを開けませんでした (code {})", rc));
+        }
+
+        let val_w = utf16_z(name);
+        let mut bytes = [0u8; 12];
+        bytes[0] = if enabled { 0x02 } else { 0x03 };
+        let src = unsafe {
+            RegSetValueExW(
+                hk,
+                val_w.as_ptr(),
+                0,
+                REG_BINARY,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            )
+        };
+        unsafe {
+            RegCloseKey(hk);
+        }
+        if src == ERROR_ACCESS_DENIED {
+            Err("システム項目を変更するには管理者権限で実行してください".into())
+        } else if src != ERROR_SUCCESS {
+            Err(format!("状態の変更に失敗しました (code {})", src))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+pub fn set_startup_enabled(name: &str, source: &str, enabled: bool) -> Result<(), String> {
+    win_startup::set_entry_enabled(name, source, enabled)
+}
+
+pub fn refresh_startup_entries() -> Vec<StartupEntry> {
+    collect_startup_entries()
 }
 
 pub fn run_new_task(cmd_line: &str) -> Result<(), String> {
@@ -478,6 +1091,7 @@ pub struct StartupEntry {
     pub name: String,
     pub source: String,
     pub command: String,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -975,40 +1589,26 @@ fn collect_socket_briefs(pid_names: &HashMap<u32, String>) -> Vec<SocketBrief> {
 
 fn collect_startup_entries() -> Vec<StartupEntry> {
     let mut entries = Vec::new();
-    for (hive, label) in [
-        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "USER REG"),
-        (r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run", "SYSTEM REG"),
+    for (root, subkey, label) in [
+        (
+            win_startup::HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            "USER REG",
+        ),
+        (
+            win_startup::HKEY_LOCAL_MACHINE,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            "SYSTEM REG",
+        ),
     ] {
-        if let Ok(out) = Command::new("reg")
-            .args(["query", hive])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if let Some(pos) = trimmed.find("REG_SZ") {
-                    let name = trimmed[..pos].trim();
-                    let cmd = trimmed[pos + 6..].trim();
-                    if !name.is_empty() && !cmd.is_empty() {
-                        entries.push(StartupEntry {
-                            name: name.to_string(),
-                            source: label.to_string(),
-                            command: cmd.to_string(),
-                        });
-                    }
-                } else if let Some(pos) = trimmed.find("REG_EXPAND_SZ") {
-                    let name = trimmed[..pos].trim();
-                    let cmd = trimmed[pos + 13..].trim();
-                    if !name.is_empty() && !cmd.is_empty() {
-                        entries.push(StartupEntry {
-                            name: name.to_string(),
-                            source: label.to_string(),
-                            command: cmd.to_string(),
-                        });
-                    }
-                }
-            }
+        for (name, cmd) in win_startup::enum_run_key(root, subkey) {
+            let enabled = win_startup::is_entry_enabled(&name, label);
+            entries.push(StartupEntry {
+                name,
+                source: label.to_string(),
+                command: cmd,
+                enabled,
+            });
         }
     }
 
@@ -1023,10 +1623,12 @@ fn collect_startup_entries() -> Vec<StartupEntry> {
             for ent in read.flatten() {
                 let name = ent.file_name().to_string_lossy().to_string();
                 if !name.eq_ignore_ascii_case("desktop.ini") {
+                    let enabled = win_startup::is_entry_enabled(&name, "STARTUP DIR");
                     entries.push(StartupEntry {
                         name,
                         source: "STARTUP DIR".into(),
                         command: ent.path().display().to_string(),
+                        enabled,
                     });
                 }
             }
