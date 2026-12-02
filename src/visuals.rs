@@ -1,6 +1,5 @@
-use crate::chassis::{draw_chassis_cutaway, ChassisPart};
 use crate::monitor::{format_rate_kbs, MonitorSnapshot, SystemHistoryPoint};
-use crate::store::{ChassisFormFactor, PerfVizMode};
+use crate::store::PerfVizMode;
 use crate::theme::{with_alpha, Palette};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Rounding, Sense, Shape, Stroke, Vec2};
 use std::collections::VecDeque;
@@ -9,7 +8,6 @@ use std::collections::VecDeque;
 pub struct PerfInteraction {
     pub hover_telemetry: Option<String>,
     pub clicked_pid: Option<u32>,
-    pub clicked_chassis_part: Option<ChassisPart>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -19,8 +17,6 @@ pub fn draw_perf_plate(
     history: &VecDeque<SystemHistoryPoint>,
     core_history: &[VecDeque<f32>],
     mode: PerfVizMode,
-    chassis_form: ChassisFormFactor,
-    selected_chassis_part: Option<ChassisPart>,
     yen_per_kwh: f32,
     ja: bool,
     size: Vec2,
@@ -45,36 +41,9 @@ pub fn draw_perf_plate(
         PerfVizMode::ThermalsPower => {
             draw_mode_thermals_power(&painter, content, snap, history, yen_per_kwh, ja, hover_pos, p)
         }
-        PerfVizMode::Chassis => {
-            let anim_time = ui.input(|i| i.time);
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(33));
-            let ci = draw_chassis_cutaway(
-                &painter,
-                content,
-                snap,
-                chassis_form,
-                yen_per_kwh,
-                anim_time,
-                selected_chassis_part,
-                hover_pos,
-                clicked_pos,
-                ja,
-                p,
-            );
-            if ci.hovered_part.is_some() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            PerfInteraction {
-                hover_telemetry: ci.hover_telemetry,
-                clicked_pid: None,
-                clicked_chassis_part: ci.clicked_part,
-            }
-        }
     };
 
     if res.clicked_pid.is_some()
-        || res.clicked_chassis_part.is_some()
         || (matches!(mode, PerfVizMode::Memory) && res.hover_telemetry.is_some())
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -341,7 +310,6 @@ fn draw_mode_overview(
     PerfInteraction {
         hover_telemetry,
         clicked_pid: None,
-        clicked_chassis_part: None,
     }
 }
 
@@ -479,7 +447,6 @@ fn draw_mode_cores(
     PerfInteraction {
         hover_telemetry,
         clicked_pid: None,
-        clicked_chassis_part: None,
     }
 }
 
@@ -636,7 +603,6 @@ fn draw_mode_memory(
     PerfInteraction {
         hover_telemetry,
         clicked_pid,
-        clicked_chassis_part: None,
     }
 }
 
@@ -942,7 +908,6 @@ fn draw_mode_gpu(
     PerfInteraction {
         hover_telemetry,
         clicked_pid,
-        clicked_chassis_part: None,
     }
 }
 
@@ -1175,7 +1140,6 @@ fn draw_mode_io(
     PerfInteraction {
         hover_telemetry,
         clicked_pid,
-        clicked_chassis_part: None,
     }
 }
 
@@ -1465,7 +1429,6 @@ fn draw_mode_thermals_power(
     PerfInteraction {
         hover_telemetry,
         clicked_pid: None,
-        clicked_chassis_part: None,
     }
 }
 

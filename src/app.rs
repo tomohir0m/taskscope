@@ -1,4 +1,9 @@
-use crate::chassis::ChassisPart;
+use crate::chassis::{draw_chassis_stage, ChassisContext, ChassisPart};
+use crate::devices::{
+    flush_dns_cache, open_device_manager, open_os_settings_for_category, play_audio_test_tone,
+    poll_xinput_gamepads, rumble_xinput_gamepad, run_ping_test, trigger_device_scan,
+    DeviceCategory, DeviceEntry, DeviceInventoryShared, MonitorDisplayInfo,
+};
 use crate::freeze::{
     format_freeze_report, scan_driver_event_logs, spawn_freeze_watcher, FreezeEvent, FreezeShared,
 };
@@ -11,7 +16,7 @@ use crate::monitor::{
     set_window_borderless, set_window_click_through, set_window_opacity, set_window_topmost,
     spawn_monitor_worker, suspend_process, trim_process_working_set, FileLockerInfo, LifecycleKind,
     MonitorShared, MonitorSnapshot, PickedWindowInfo, ProcessEntry, ProcessExtraDetails,
-    ProcessPriority, WakeLockReport,
+    ProcessPriority, SystemHistoryPoint, WakeLockReport,
 };
 use crate::store::{ChassisFormFactor, Language, PerfVizMode, PersistedStore, RefreshRate};
 use crate::theme::{
@@ -28,7 +33,7 @@ use egui::{
     Align, Align2, Color32, FontId, Key, Layout, Pos2, Rect, RichText, Rounding, ScrollArea, Sense,
     Stroke, TextEdit, Vec2, ViewportCommand, WindowLevel,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,7 +41,8 @@ use std::time::{Duration, Instant};
 enum ActiveTab {
     Processes,
     Performance,
-    Network,
+    Hardware,
+    Devices,
     Startup,
     Diagnostics,
     Alerts,
@@ -48,7 +54,8 @@ impl ActiveTab {
             match self {
                 Self::Processes => "プロセス",
                 Self::Performance => "パフォーマンス",
-                Self::Network => "ネットワーク",
+                Self::Hardware => "ハードウェア",
+                Self::Devices => "機器・アダプタ",
                 Self::Startup => "スタートアップ",
                 Self::Diagnostics => "診断",
                 Self::Alerts => "アラート",
@@ -57,7 +64,8 @@ impl ActiveTab {
             match self {
                 Self::Processes => "Processes",
                 Self::Performance => "Performance",
-                Self::Network => "Network",
+                Self::Hardware => "Hardware",
+                Self::Devices => "Devices",
                 Self::Startup => "Startup apps",
                 Self::Diagnostics => "Diagnostics",
                 Self::Alerts => "Alerts",
@@ -66,7 +74,8 @@ impl ActiveTab {
             match self {
                 Self::Processes => "PROCESSES",
                 Self::Performance => "PERFORMANCE",
-                Self::Network => "NETWORK",
+                Self::Hardware => "HARDWARE",
+                Self::Devices => "DEVICES",
                 Self::Startup => "STARTUP",
                 Self::Diagnostics => "DIAGNOSTICS",
                 Self::Alerts => "ALERTS",
@@ -78,7 +87,8 @@ impl ActiveTab {
         match self {
             Self::Processes => 0,
             Self::Performance => 1,
-            Self::Network => 2,
+            Self::Hardware => 6,
+            Self::Devices => 7,
             Self::Startup => 3,
             Self::Diagnostics => 4,
             Self::Alerts => 5,
@@ -89,7 +99,8 @@ impl ActiveTab {
         &[
             Self::Processes,
             Self::Performance,
-            Self::Network,
+            Self::Hardware,
+            Self::Devices,
             Self::Startup,
             Self::Diagnostics,
             Self::Alerts,
@@ -263,7 +274,16 @@ pub struct TaskscopeApp {
     cached_extra: Option<(u32, ProcessExtraDetails, Instant)>,
     show_affinity_panel: bool,
 
-    // Network & Startup filters
+    // Network, Devices & Startup state
+    device_inv: Arc<Mutex<DeviceInventoryShared>>,
+    device_cat: DeviceCategory,
+    device_query: String,
+    selected_device_id: Option<String>,
+    ping_host_input: String,
+    mouse_poll_times: VecDeque<Instant>,
+    mouse_poll_hz: f32,
+    mouse_last_pos: Option<Pos2>,
+    last_key_pressed: String,
     net_query: String,
     net_filter: NetStateFilter,
     startup_query: String,
@@ -300,6 +320,8 @@ impl TaskscopeApp {
         if store.settings.auto_check_updates {
             check_for_updates(updater.clone(), cc.egui_ctx.clone(), true);
         }
+        let device_inv = Arc::new(Mutex::new(DeviceInventoryShared::default()));
+        trigger_device_scan(device_inv.clone(), cc.egui_ctx.clone());
 
         Self {
             store,
@@ -344,6 +366,15 @@ impl TaskscopeApp {
             armed_kill_pid: None,
             cached_extra: None,
             show_affinity_panel: false,
+            device_inv,
+            device_cat: DeviceCategory::All,
+            device_query: String::new(),
+            selected_device_id: None,
+            ping_host_input: "1.1.1.1".into(),
+            mouse_poll_times: VecDeque::with_capacity(64),
+            mouse_poll_hz: 0.0,
+            mouse_last_pos: None,
+            last_key_pressed: String::new(),
             net_query: String::new(),
             net_filter: NetStateFilter::All,
             startup_query: String::new(),
@@ -1370,8 +1401,7 @@ impl eframe::App for TaskscopeApp {
                                 self.render_performance_inspector(ui, snap, &p);
                             });
                     }
-                    ActiveTab::Network => {
-                        paint_stage_backdrop(ui.painter(), left_rect, &p);
+                    ActiveTab::Hardware => {
                         if !p.is_fluent {
                             ui.painter().rect_filled(right_rect, Rounding::ZERO, p.surface);
                             ui.painter().line_segment(
@@ -1382,21 +1412,29 @@ impl eframe::App for TaskscopeApp {
 
                         let mut left_ui = ui.new_child(
                             egui::UiBuilder::new()
-                                .max_rect(left_rect.shrink2(Vec2::new(18.0, 16.0)))
+                                .max_rect(left_rect.shrink2(Vec2::new(18.0, 14.0)))
                                 .layout(Layout::top_down(Align::LEFT)),
                         );
-                        self.render_network_left(&mut left_ui, ctx, snap, &p);
+                        self.render_hardware_stage(&mut left_ui, ctx, snap, &p);
 
                         let mut right_ui = ui.new_child(
                             egui::UiBuilder::new()
-                                .max_rect(right_rect.shrink2(Vec2::new(18.0, 16.0)))
+                                .max_rect(right_rect.shrink2(Vec2::new(18.0, 14.0)))
                                 .layout(Layout::top_down(Align::LEFT)),
                         );
                         ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show(&mut right_ui, |ui| {
-                                self.render_network_inspector(ui, snap, &p);
+                                self.render_hardware_inspector(ui, ctx, snap, &history, &p);
                             });
+                    }
+                    ActiveTab::Devices => {
+                        let mut full_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(full_rect.shrink2(Vec2::new(18.0, 14.0)))
+                                .layout(Layout::top_down(Align::LEFT)),
+                        );
+                        self.render_devices_view(&mut full_ui, ctx, snap, &p);
                     }
                     ActiveTab::Startup => {
                         let mut full_ui = ui.new_child(
@@ -1516,7 +1554,7 @@ impl TaskscopeApp {
                 ui.label(RichText::new(self.tab.label(ja, true)).size(12.0).color(p.ink_dim));
             } else {
                 ui.label(RichText::new("T A S K S C O P E").monospace().size(12.0).strong().color(p.ink));
-                ui.add_space(20.0);
+                ui.add_space(14.0);
                 for &tab in ActiveTab::all() {
                     let active = self.tab == tab;
                     let text = if tab == ActiveTab::Alerts && alerts_count > 0 {
@@ -1524,7 +1562,19 @@ impl TaskscopeApp {
                     } else {
                         tab.label(ja, false).to_string()
                     };
-                    let tab_w = if ja { 78.0 } else { 84.0 };
+                    let tab_w = if ja {
+                        match tab {
+                            ActiveTab::Performance | ActiveTab::Devices | ActiveTab::Startup => 88.0,
+                            ActiveTab::Hardware => 78.0,
+                            ActiveTab::Diagnostics => 48.0,
+                            _ => 68.0,
+                        }
+                    } else {
+                        match tab {
+                            ActiveTab::Performance | ActiveTab::Diagnostics => 90.0,
+                            _ => 76.0,
+                        }
+                    };
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(tab_w, 46.0), Sense::click());
                     if resp.hovered() {
                         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2886,26 +2936,6 @@ impl TaskscopeApp {
             });
         });
 
-        if mode == PerfVizMode::Chassis {
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-                let detected = crate::hardware::detect_default_chassis_form();
-                if action_btn(ui, if ja { "自動判定" } else { "AUTO" }, false, p) {
-                    self.store.settings.chassis_form = detected;
-                    self.selected_chassis_part = None;
-                    self.store.save();
-                }
-                for &ff in ChassisFormFactor::all() {
-                    if toggle_btn(ui, ff.label(ja), self.store.settings.chassis_form == ff, p) {
-                        self.store.settings.chassis_form = ff;
-                        self.selected_chassis_part = None;
-                        self.store.save();
-                    }
-                }
-            });
-        }
-
         ui.add_space(8.0);
 
         let plate_h = (ui.available_height() - 44.0).max(280.0);
@@ -2915,8 +2945,6 @@ impl TaskscopeApp {
             history,
             core_history,
             mode,
-            self.store.settings.chassis_form,
-            self.selected_chassis_part,
             self.store.settings.electricity_yen_per_kwh,
             ja,
             Vec2::new(ui.available_width(), plate_h),
@@ -2927,9 +2955,6 @@ impl TaskscopeApp {
             self.selected_pid = Some(pid);
             self.tab = ActiveTab::Processes;
             self.notify(format!("PID {} を表示しています", pid));
-        }
-        if let Some(part) = inter.clicked_chassis_part {
-            self.selected_chassis_part = Some(part);
         }
 
         ui.add_space(8.0);
@@ -2946,98 +2971,10 @@ impl TaskscopeApp {
 
     fn render_performance_inspector(&mut self, ui: &mut egui::Ui, snap: &MonitorSnapshot, p: &Palette) {
         let ja = self.ja();
-        let mode = self.store.settings.perf_mode;
         let gpu = &snap.gpu;
         let tp = &snap.thermal_power;
         let rate = self.store.settings.electricity_yen_per_kwh;
         let yen_h = (tp.total_watts as f64 / 1000.0) * rate as f64;
-
-        // Contextual Selected Part Card when in PC Chassis Cutaway mode
-        if mode == PerfVizMode::Chassis {
-            adaptive_section_frame(p).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                section_heading(
-                    ui,
-                    "00 / CHASSIS INSPECTOR",
-                    if ja { "内部パーツ詳細（図のパーツをクリック）" } else { "Selected Chassis Part" },
-                    p,
-                );
-                ui.add_space(6.0);
-                rule(ui, p);
-                if let Some(part) = self.selected_chassis_part {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(part.label(ja)).size(13.5).strong().color(p.accent));
-                        if let Some(target) = part.target_perf_mode() {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if compact_btn(ui, if ja { "詳細タブへ →" } else { "OPEN VIEW →" }, p) {
-                                    self.store.settings.perf_mode = target;
-                                    self.store.save();
-                                }
-                            });
-                        }
-                    });
-                    ui.add_space(4.0);
-                    match part {
-                        ChassisPart::Cpu => {
-                            catalog_row(ui, "CPU", &snap.cpu_brand, false, p);
-                            catalog_row(ui, if ja { "使用率 / 周波数" } else { "LOAD / CLK" }, &format!("{:.1}% · {} MHz", snap.cpu_total_pct, snap.cpu_freq_mhz), false, p);
-                            catalog_row(ui, if ja { "温度 / ファン" } else { "TEMP / FAN" }, &format!("{:.1}°C · {} RPM", tp.cpu_temp_c, tp.cpu_fan_rpm), false, p);
-                            catalog_row(ui, if ja { "電力" } else { "POWER" }, &format!("{:.1} W", tp.cpu_watts), false, p);
-                        }
-                        ChassisPart::Gpu => {
-                            catalog_row(ui, "GPU", &gpu.name, false, p);
-                            catalog_row(ui, if ja { "使用率 / VRAM" } else { "LOAD / VRAM" }, &format!("{:.0}% · {:.0}/{:.0} MB", gpu.util_pct, gpu.vram_used_mb, gpu.vram_total_mb), false, p);
-                            catalog_row(ui, if ja { "温度 / ファン" } else { "TEMP / FAN" }, &format!("{}°C · {}%", gpu.temp_c.map(|v| format!("{:.0}", v)).unwrap_or_else(|| "—".into()), gpu.fan_pct.map(|v| format!("{:.0}", v)).unwrap_or_else(|| "—".into())), false, p);
-                            catalog_row(ui, if ja { "電力 / クロック" } else { "PWR / CLK" }, &format!("{:.0}W · {} MHz", tp.gpu_watts, gpu.clock_core_mhz.map(|c| c.to_string()).unwrap_or_else(|| "—".into())), false, p);
-                        }
-                        ChassisPart::Ram => {
-                            let pct = if snap.ram_total_gb > 0.0 { snap.ram_used_gb / snap.ram_total_gb * 100.0 } else { 0.0 };
-                            catalog_row(ui, if ja { "物理メモリ" } else { "PHYSICAL" }, &format!("{:.2} / {:.2} GB ({:.1}%)", snap.ram_used_gb, snap.ram_total_gb, pct), false, p);
-                            catalog_row(ui, if ja { "空き容量" } else { "AVAILABLE" }, &format!("{:.2} GB", (snap.ram_total_gb - snap.ram_used_gb).max(0.0)), false, p);
-                            catalog_row(ui, if ja { "スワップ" } else { "SWAP" }, &format!("{:.2} / {:.2} GB", snap.swap_used_gb, snap.swap_total_gb), false, p);
-                        }
-                        ChassisPart::Storage => {
-                            catalog_row(ui, if ja { "読込 / 書込" } else { "READ / WRITE" }, &format!("{} / {}", format_rate_kbs(snap.disk_read_kbs), format_rate_kbs(snap.disk_write_kbs)), false, p);
-                            if let Some(st) = tp.ssd_temp_c {
-                                catalog_row(ui, if ja { "SSD 温度" } else { "SSD TEMP" }, &format!("{:.0}°C", st), false, p);
-                            }
-                            for d in snap.disks.iter().take(3) {
-                                catalog_row(ui, &d.mount, &format!("{:.0} / {:.0} GB ({})", d.used_gb, d.total_gb, d.fs), false, p);
-                            }
-                        }
-                        ChassisPart::Psu | ChassisPart::Battery => {
-                            catalog_row(ui, if ja { "合計消費電力" } else { "TOTAL POWER" }, &format!("{:.1} W", tp.total_watts), false, p);
-                            catalog_row(ui, if ja { "内訳" } else { "BREAKDOWN" }, &format!("GPU {:.0}W + CPU {:.0}W + SYS {:.0}W", tp.gpu_watts, tp.cpu_watts, tp.system_misc_watts), false, p);
-                            catalog_row(ui, if ja { "電気代目安" } else { "EST COST" }, &format!("¥{:.2}/h · ¥{:.0}/月(8h)", yen_h, yen_h * 8.0 * 30.0), false, p);
-                            if let Some(bp) = tp.battery_pct {
-                                catalog_row(ui, if ja { "バッテリー" } else { "BATTERY" }, &format!("{:.0}% ({})", bp, if tp.battery_charging { "AC" } else { "放電" }), false, p);
-                            }
-                        }
-                        ChassisPart::FrontFans | ChassisPart::RearFan | ChassisPart::Motherboard => {
-                            catalog_row(ui, if ja { "マザーボード温度" } else { "MB TEMP" }, &format!("{:.1}°C", tp.mb_temp_c.unwrap_or(35.0)), false, p);
-                            catalog_row(ui, if ja { "ケースファン" } else { "CASE FAN" }, &format!("{} RPM", tp.case_fan_rpm), false, p);
-                            catalog_row(ui, if ja { "CPU ファン" } else { "CPU FAN" }, &format!("{} RPM", tp.cpu_fan_rpm), false, p);
-                        }
-                        ChassisPart::Network => {
-                            catalog_row(ui, if ja { "受信 / 送信" } else { "RX / TX" }, &format!("↓ {} · ↑ {}", format_rate_kbs(snap.net_rx_kbs), format_rate_kbs(snap.net_tx_kbs)), false, p);
-                        }
-                    }
-                } else {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(if ja {
-                            "左の PC 内部図の CPU・GPU・メモリ・SSD・PSU・ファンをクリックすると、ここに詳細スペックとジャンプボタンが表示されます。"
-                        } else {
-                            "Click any component in the PC cutaway (CPU, GPU, RAM, SSD, PSU, Fans) to inspect details here."
-                        })
-                        .size(11.0)
-                        .color(p.ink_dim),
-                    );
-                }
-            });
-            ui.add_space(10.0);
-        }
 
         // Hardware & Detailed GPU Specs
         adaptive_section_frame(p).show(ui, |ui| {
@@ -3126,18 +3063,6 @@ impl TaskscopeApp {
                 false,
                 p,
             );
-            if !tp.lhm_connected {
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(if ja {
-                        "※ GPU 温度/電力/ファンは実測。マザーボードの CPU/ケースファン RPM を実測するには LibreHardwareMonitor を起動すると自動連携します。"
-                    } else {
-                        "Tip: GPU metrics are live. Run LibreHardwareMonitor in the background to unlock motherboard CPU/case fan RPM sensors."
-                    })
-                    .size(9.5)
-                    .color(p.ink_dim),
-                );
-            }
         });
 
         ui.add_space(10.0);
@@ -3161,6 +3086,1046 @@ impl TaskscopeApp {
                     false,
                     p,
                 );
+            }
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // TAB 3: HARDWARE (Top-Level Interactive Visual Cutaway + Focused Part Inspector)
+    // -----------------------------------------------------------------------
+    fn render_hardware_stage(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        snap: &MonitorSnapshot,
+        p: &Palette,
+    ) {
+        let ja = self.ja();
+        let (drives, net_adapters) = self
+            .device_inv
+            .lock()
+            .map(|d| (d.physical_drives.clone(), d.net_adapters.clone()))
+            .unwrap_or_default();
+
+        let size = ui.available_size();
+        let (rect, resp) = ui.allocate_exact_size(
+            Vec2::new(size.x.max(260.0), size.y.max(260.0)),
+            Sense::click(),
+        );
+        let painter = ui.painter_at(rect);
+        let hover_pos = resp.hover_pos();
+        let clicked_pos = if resp.clicked() {
+            resp.interact_pointer_pos().or(hover_pos)
+        } else {
+            None
+        };
+
+        let anim_time = ui.input(|i| i.time);
+        ctx.request_repaint_after(Duration::from_millis(33));
+
+        let cctx = ChassisContext {
+            snap,
+            drives: &drives,
+            net_adapters: &net_adapters,
+            yen_per_kwh: self.store.settings.electricity_yen_per_kwh,
+            anim_time,
+            selected_part: self.selected_chassis_part,
+            hover_pos,
+            clicked_pos,
+            ja,
+            p,
+        };
+        let inter = draw_chassis_stage(&painter, rect, self.store.settings.chassis_form, &cctx);
+        self.hover_telemetry = inter.hover_telemetry;
+        if inter.hovered_part.is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if let Some(part) = inter.clicked_part {
+            if self.selected_chassis_part == Some(part) {
+                self.selected_chassis_part = None;
+            } else {
+                self.selected_chassis_part = Some(part);
+            }
+        }
+    }
+
+    fn render_hardware_inspector(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        snap: &MonitorSnapshot,
+        history: &VecDeque<SystemHistoryPoint>,
+        p: &Palette,
+    ) {
+        let ja = self.ja();
+        let gpu = &snap.gpu;
+        let tp = &snap.thermal_power;
+        let rate = self.store.settings.electricity_yen_per_kwh;
+        let yen_h = (tp.total_watts as f64 / 1000.0) * rate as f64;
+        let (drives, net_adapters) = self
+            .device_inv
+            .lock()
+            .map(|d| (d.physical_drives.clone(), d.net_adapters.clone()))
+            .unwrap_or_default();
+
+        // If a specific component is clicked, display ONLY that component's deep-dive!
+        if let Some(part) = self.selected_chassis_part {
+            adaptive_section_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(part.label(ja))
+                            .size(15.0)
+                            .strong()
+                            .color(p.ink),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if compact_btn(ui, if ja { "× 閉じる" } else { "× CLOSE" }, p) {
+                            self.selected_chassis_part = None;
+                        }
+                        if part == ChassisPart::Network {
+                            if compact_btn(ui, if ja { "ネットワークへ →" } else { "NETWORK →" }, p) {
+                                self.tab = ActiveTab::Devices;
+                                self.device_cat = DeviceCategory::Network;
+                            }
+                        } else if let Some(target) = part.target_perf_mode() {
+                            if compact_btn(ui, if ja { "グラフ詳細 →" } else { "DETAILS →" }, p) {
+                                self.store.settings.perf_mode = target;
+                                self.store.save();
+                                self.tab = ActiveTab::Performance;
+                            }
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                rule(ui, p);
+                ui.add_space(6.0);
+
+                match part {
+                    ChassisPart::Cpu => {
+                        let cpu_vals: Vec<f32> = history.iter().map(|h| h.cpu_pct).collect();
+                        draw_mini_sparkline(
+                            ui,
+                            if ja { "CPU 使用率推移" } else { "CPU LOAD" },
+                            &format!("{:.1}%", snap.cpu_total_pct),
+                            &cpu_vals,
+                            100.0,
+                            p,
+                        );
+                        ui.add_space(8.0);
+                        catalog_row(ui, if ja { "モデル" } else { "MODEL" }, &snap.cpu_brand, true, p);
+                        catalog_row(
+                            ui,
+                            if ja { "コア / スレッド" } else { "CORES" },
+                            &format!("{} 物理 / {} 論理", snap.physical_cores, snap.logical_cores),
+                            false,
+                            p,
+                        );
+                        catalog_row(
+                            ui,
+                            if ja { "動作クロック" } else { "CLOCK" },
+                            &format!("{} MHz ({:.2} GHz)", snap.cpu_freq_mhz, snap.cpu_freq_mhz as f64 / 1000.0),
+                            false,
+                            p,
+                        );
+                        catalog_row(
+                            ui,
+                            if ja { "温度" } else { "TEMP" },
+                            &format!("{:.1} °C", tp.cpu_temp_c),
+                            false,
+                            p,
+                        );
+                        catalog_row(
+                            ui,
+                            if ja { "消費電力" } else { "POWER" },
+                            &format!("{:.1} W", tp.cpu_watts),
+                            false,
+                            p,
+                        );
+                        catalog_row(
+                            ui,
+                            if ja { "冷却ファン" } else { "COOLER" },
+                            &if tp.cpu_fan_rpm == 0 {
+                                "ファンレス (0 RPM)".into()
+                            } else {
+                                format!("{} RPM", tp.cpu_fan_rpm)
+                            },
+                            false,
+                            p,
+                        );
+
+                        ui.add_space(10.0);
+                        section_heading(ui, "TOP CPU PROCESSES", if ja { "CPU 上位プロセス" } else { "Top CPU Processes" }, p);
+                        ui.add_space(4.0);
+                        let mut by_cpu: Vec<_> = snap.processes.iter().collect();
+                        by_cpu.sort_by(|a, b| b.cpu_pct.partial_cmp(&a.cpu_pct).unwrap_or(std::cmp::Ordering::Equal));
+                        for pr in by_cpu.iter().take(5) {
+                            if catalog_row(
+                                ui,
+                                &truncate_str(&pr.name, 14),
+                                &format!("{:.1}%  ·  {:.0} MB  ·  PID {}", pr.cpu_pct, pr.memory_mb, pr.pid),
+                                true,
+                                p,
+                            ) {
+                                self.selected_pid = Some(pr.pid);
+                                self.tab = ActiveTab::Processes;
+                            }
+                        }
+                    }
+                    ChassisPart::Gpu => {
+                        let gpu_vals: Vec<f32> = history.iter().map(|h| h.gpu_pct).collect();
+                        draw_mini_sparkline(
+                            ui,
+                            if ja { "GPU 使用率推移" } else { "GPU LOAD" },
+                            &format!("{:.1}%", gpu.util_pct),
+                            &gpu_vals,
+                            100.0,
+                            p,
+                        );
+                        ui.add_space(8.0);
+                        if catalog_row(ui, if ja { "モデル" } else { "MODEL" }, &gpu.name, true, p) {
+                            ctx.copy_text(gpu.name.clone());
+                            self.notify(if ja { "GPU 名をコピーしました" } else { "COPIED GPU NAME" });
+                        }
+                        if gpu.vram_total_mb > 0.0 {
+                            let vp = (gpu.vram_used_mb / gpu.vram_total_mb * 100.0).clamp(0.0, 100.0);
+                            catalog_row(
+                                ui,
+                                "VRAM",
+                                &format!("{:.0} / {:.0} MB ({:.1}%)", gpu.vram_used_mb, gpu.vram_total_mb, vp),
+                                false,
+                                p,
+                            );
+                        }
+                        catalog_row(
+                            ui,
+                            if ja { "エンジン" } else { "ENGINES" },
+                            &format!(
+                                "3D {:.0}% · Copy {:.0}% · Dec {:.0}% · Enc {:.0}%",
+                                gpu.engine_3d_pct, gpu.engine_copy_pct, gpu.engine_decode_pct, gpu.engine_encode_pct
+                            ),
+                            false,
+                            p,
+                        );
+                        if let (Some(c), Some(m)) = (gpu.clock_core_mhz, gpu.clock_mem_mhz) {
+                            catalog_row(ui, if ja { "クロック" } else { "CLOCKS" }, &format!("Core {} MHz · Mem {} MHz", c, m), false, p);
+                        }
+                        if let Some(t) = gpu.temp_c {
+                            catalog_row(ui, if ja { "温度" } else { "TEMP" }, &format!("{:.0} °C", t), false, p);
+                        }
+                        if let Some(f) = gpu.fan_pct {
+                            catalog_row(ui, if ja { "ファン" } else { "FAN" }, &format!("{:.0}%", f), false, p);
+                        }
+                        let pwr_s = match (gpu.power_w, gpu.power_limit_w) {
+                            (Some(w), Some(l)) => format!("{:.1} W / 上限 {:.0} W", w, l),
+                            (Some(w), None) => format!("{:.1} W", w),
+                            _ => format!("{:.1} W", tp.gpu_watts),
+                        };
+                        catalog_row(ui, if ja { "消費電力" } else { "POWER" }, &pwr_s, false, p);
+                        if let Some(drv) = &gpu.driver_version {
+                            let pcie = match (gpu.pcie_gen, gpu.pcie_width) {
+                                (Some(g), Some(w)) => format!("  ·  PCIe {}.0 x{}", g, w),
+                                _ => String::new(),
+                            };
+                            catalog_row(ui, if ja { "ドライバ" } else { "DRIVER" }, &format!("{}{}", drv, pcie), false, p);
+                        }
+
+                        ui.add_space(10.0);
+                        section_heading(ui, "TOP GPU PROCESSES", if ja { "GPU 上位プロセス" } else { "Top GPU Processes" }, p);
+                        ui.add_space(4.0);
+                        let mut by_gpu: Vec<_> = snap
+                            .processes
+                            .iter()
+                            .filter(|pr| pr.gpu_pct > 0.05 || pr.gpu_mem_mb >= 1.0)
+                            .collect();
+                        by_gpu.sort_by(|a, b| {
+                            b.gpu_pct
+                                .partial_cmp(&a.gpu_pct)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| b.gpu_mem_mb.partial_cmp(&a.gpu_mem_mb).unwrap_or(std::cmp::Ordering::Equal))
+                        });
+                        if by_gpu.is_empty() {
+                            ui.label(RichText::new(if ja { "稼働中の GPU プロセスなし" } else { "No active GPU processes" }).size(10.5).color(p.ink_dim));
+                        } else {
+                            for pr in by_gpu.iter().take(5) {
+                                if catalog_row(
+                                    ui,
+                                    &truncate_str(&pr.name, 14),
+                                    &format!("GPU {:.1}%  ·  VRAM {:.0} MB", pr.gpu_pct, pr.gpu_mem_mb),
+                                    true,
+                                    p,
+                                ) {
+                                    self.selected_pid = Some(pr.pid);
+                                    self.tab = ActiveTab::Processes;
+                                }
+                            }
+                        }
+                    }
+                    ChassisPart::Ram => {
+                        let ram_vals: Vec<f32> = history.iter().map(|h| h.ram_pct).collect();
+                        let ram_pct = if snap.ram_total_gb > 0.0 {
+                            snap.ram_used_gb / snap.ram_total_gb * 100.0
+                        } else {
+                            0.0
+                        };
+                        draw_mini_sparkline(
+                            ui,
+                            if ja { "メモリ使用率推移" } else { "MEMORY LOAD" },
+                            &format!("{:.1}%", ram_pct),
+                            &ram_vals,
+                            100.0,
+                            p,
+                        );
+                        ui.add_space(8.0);
+                        catalog_row(ui, if ja { "使用中 / 合計" } else { "USED / TOTAL" }, &format!("{:.2} / {:.2} GB ({:.1}%)", snap.ram_used_gb, snap.ram_total_gb, ram_pct), false, p);
+                        catalog_row(ui, if ja { "空きメモリ" } else { "AVAILABLE" }, &format!("{:.2} GB", (snap.ram_total_gb - snap.ram_used_gb).max(0.0)), false, p);
+                        catalog_row(ui, if ja { "スワップ" } else { "SWAP" }, &format!("{:.2} / {:.2} GB", snap.swap_used_gb, snap.swap_total_gb), false, p);
+
+                        ui.add_space(10.0);
+                        section_heading(ui, "TOP MEMORY PROCESSES", if ja { "メモリ上位プロセス" } else { "Top Memory Processes" }, p);
+                        ui.add_space(4.0);
+                        let mut by_mem: Vec<_> = snap.processes.iter().collect();
+                        by_mem.sort_by(|a, b| b.memory_mb.partial_cmp(&a.memory_mb).unwrap_or(std::cmp::Ordering::Equal));
+                        for pr in by_mem.iter().take(6) {
+                            if catalog_row(
+                                ui,
+                                &truncate_str(&pr.name, 14),
+                                &format!("{:.1} MB  ·  PID {}", pr.memory_mb, pr.pid),
+                                true,
+                                p,
+                            ) {
+                                self.selected_pid = Some(pr.pid);
+                                self.tab = ActiveTab::Processes;
+                            }
+                        }
+                    }
+                    ChassisPart::Storage | ChassisPart::Hdd => {
+                        catalog_row(
+                            ui,
+                            if ja { "読込 / 書込" } else { "READ / WRITE" },
+                            &format!("R {}  ·  W {}", format_rate_kbs(snap.disk_read_kbs), format_rate_kbs(snap.disk_write_kbs)),
+                            false,
+                            p,
+                        );
+                        if !drives.is_empty() {
+                            ui.add_space(8.0);
+                            section_heading(ui, "PHYSICAL DRIVES", if ja { "搭載ドライブ" } else { "Physical Drives" }, p);
+                            ui.add_space(4.0);
+                            for d in &drives {
+                                let t = d.temp_c.map(|v| format!(" · {:.0}°C", v)).unwrap_or_default();
+                                let sz = if d.size_gb > 0.0 { format!(" · {:.0} GB", d.size_gb) } else { String::new() };
+                                catalog_row(
+                                    ui,
+                                    d.media_type.label(),
+                                    &format!("{}{}{} ({})", d.model, sz, t, d.health),
+                                    false,
+                                    p,
+                                );
+                            }
+                        }
+                        ui.add_space(8.0);
+                        section_heading(ui, "VOLUMES", if ja { "パーティション容量" } else { "Volumes" }, p);
+                        ui.add_space(4.0);
+                        for v in &snap.disks {
+                            let pct = if v.total_gb > 0.0 { v.used_gb / v.total_gb * 100.0 } else { 0.0 };
+                            catalog_row(
+                                ui,
+                                &v.mount,
+                                &format!("{:.0} / {:.0} GB ({:.0}%)  ·  {}", v.used_gb, v.total_gb, pct, v.fs),
+                                false,
+                                p,
+                            );
+                        }
+                    }
+                    ChassisPart::Psu | ChassisPart::Battery => {
+                        let w_vals: Vec<f32> = history.iter().map(|h| h.total_watts).collect();
+                        let w_max = w_vals.iter().copied().fold(250.0_f32, f32::max);
+                        draw_mini_sparkline(
+                            ui,
+                            if ja { "消費電力推移" } else { "POWER DRAW" },
+                            &format!("{:.0} W", tp.total_watts),
+                            &w_vals,
+                            w_max,
+                            p,
+                        );
+                        ui.add_space(8.0);
+                        catalog_row(ui, if ja { "総消費電力" } else { "TOTAL" }, &format!("{:.1} W", tp.total_watts), false, p);
+                        catalog_row(ui, "GPU / CPU / 他", &format!("{:.0}W / {:.0}W / {:.0}W", tp.gpu_watts, tp.cpu_watts, tp.system_misc_watts), false, p);
+                        catalog_row(ui, if ja { "電気代 (1時間)" } else { "HOURLY COST" }, &format!("¥{:.2} / h (@{:.0}円/kWh)", yen_h, rate), false, p);
+                        catalog_row(ui, if ja { "電気代 (月8h/日)" } else { "MONTHLY (8H/D)" }, &format!("¥{:.0} / 月 (¥{:.1} / 日)", yen_h * 8.0 * 30.0, yen_h * 8.0), false, p);
+                        catalog_row(ui, if ja { "セッション累計" } else { "SESSION" }, &format!("{:.2} Wh", tp.session_wh), false, p);
+                        if let Some(bp) = tp.battery_pct {
+                            catalog_row(ui, if ja { "バッテリー" } else { "BATTERY" }, &format!("{:.0}% ({})", bp, if tp.battery_charging { "充電中 / AC" } else { "バッテリー駆動" }), false, p);
+                        }
+                    }
+                    ChassisPart::Network => {
+                        catalog_row(
+                            ui,
+                            if ja { "現在速度" } else { "LIVE RATE" },
+                            &format!("↓ {}  ·  ↑ {}", format_rate_kbs(snap.net_rx_kbs), format_rate_kbs(snap.net_tx_kbs)),
+                            false,
+                            p,
+                        );
+                        catalog_row(ui, if ja { "ソケット数" } else { "SOCKETS" }, &format!("{}", snap.sockets.len()), false, p);
+                        for na in net_adapters.iter().filter(|a| a.connected).take(4) {
+                            ui.add_space(6.0);
+                            catalog_row(ui, if na.is_wifi { "Wi-Fi" } else { "有線LAN" }, &na.name, false, p);
+                            if let Some(s) = &na.ssid {
+                                let sig = na.signal_pct.map(|v| format!(" ({}%)", v)).unwrap_or_default();
+                                catalog_row(ui, "SSID", &format!("{}{}", s, sig), false, p);
+                            }
+                            if !na.ipv4.is_empty() {
+                                if catalog_row(ui, "IPv4", &na.ipv4, true, p) {
+                                    ctx.copy_text(na.ipv4.clone());
+                                    self.notify(if ja { "IPv4 をコピーしました" } else { "COPIED IPV4" });
+                                }
+                            }
+                            if !na.link_speed.is_empty() {
+                                catalog_row(ui, if ja { "リンク速度" } else { "LINK" }, &na.link_speed, false, p);
+                            }
+                            if !na.mac.is_empty() {
+                                catalog_row(ui, "MAC", &na.mac, true, p);
+                            }
+                        }
+                    }
+                    ChassisPart::FrontFans | ChassisPart::RearFan => {
+                        section_heading(ui, "COOLING FANS", if ja { "冷却ファン" } else { "Cooling Fans" }, p);
+                        ui.add_space(4.0);
+                        for f in &tp.fans {
+                            let val = match (f.rpm, f.pct) {
+                                (Some(r), Some(pct)) => format!("{} RPM ({:.0}%)", r, pct),
+                                (Some(r), None) => format!("{} RPM", r),
+                                (None, Some(pct)) => format!("{:.0}%", pct),
+                                (None, None) => "—".into(),
+                            };
+                            catalog_row(ui, &truncate_str(&f.label, 14), &val, false, p);
+                        }
+                        ui.add_space(8.0);
+                        section_heading(ui, "TEMPERATURES", if ja { "各部温度" } else { "Temperatures" }, p);
+                        ui.add_space(4.0);
+                        for t in &tp.temps {
+                            catalog_row(ui, &truncate_str(&t.label, 14), &format!("{:.1} °C", t.temp_c), false, p);
+                        }
+                    }
+                }
+            });
+            return;
+        }
+
+        // Default when NO part is selected: crisp, minimal machine summary (NO clutter!)
+        adaptive_section_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_heading(
+                ui,
+                "SYSTEM SUMMARY",
+                if ja { "システム概要" } else { "System Summary" },
+                p,
+            );
+            ui.add_space(6.0);
+            rule(ui, p);
+            if !snap.detected_model.is_empty() {
+                catalog_row(ui, if ja { "機種" } else { "MODEL" }, &snap.detected_model, false, p);
+            }
+            catalog_row(ui, if ja { "形状" } else { "FORM" }, self.store.settings.chassis_form.resolve().label(ja), false, p);
+            catalog_row(ui, "CPU", &format!("{:.1}%  ·  {:.0}°C  ·  {} MHz", snap.cpu_total_pct, tp.cpu_temp_c, snap.cpu_freq_mhz), false, p);
+            catalog_row(ui, "GPU", &format!("{:.1}%  ·  {}°C", gpu.util_pct, gpu.temp_c.map(|v| format!("{:.0}", v)).unwrap_or_else(|| "—".into())), false, p);
+            catalog_row(ui, if ja { "メモリ" } else { "MEMORY" }, &format!("{:.1} / {:.1} GB", snap.ram_used_gb, snap.ram_total_gb), false, p);
+            catalog_row(ui, if ja { "消費電力" } else { "POWER" }, &format!("{:.0} W  ·  ¥{:.2}/h", tp.total_watts, yen_h), false, p);
+            catalog_row(ui, if ja { "稼働時間" } else { "UPTIME" }, &format_duration(snap.uptime_secs), false, p);
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // TAB 4: DEVICES & ADAPTERS (Interactive USB / Bluetooth / Audio / Display / Input / Gaming + Network)
+    // -----------------------------------------------------------------------
+    fn render_devices_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        snap: &MonitorSnapshot,
+        p: &Palette,
+    ) {
+        let ja = self.ja();
+        let inv = self
+            .device_inv
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+
+        // 1. Top Toolbar: Category Filter Pills with Live Counts + Rescan + Device Manager
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+            for &cat in DeviceCategory::all() {
+                let count = if cat == DeviceCategory::All {
+                    inv.devices.len()
+                } else {
+                    inv.devices.iter().filter(|d| d.category == cat).count()
+                };
+                let lbl = if count > 0 {
+                    format!("{} ({})", cat.label(ja), count)
+                } else {
+                    cat.label(ja).to_string()
+                };
+                if toggle_btn(ui, &lbl, self.device_cat == cat, p) {
+                    self.device_cat = cat;
+                    self.selected_device_id = None;
+                }
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_btn(
+                    ui,
+                    if inv.scanning {
+                        if ja { "スキャン中..." } else { "SCANNING..." }
+                    } else if ja {
+                        "再スキャン"
+                    } else {
+                        "RESCAN"
+                    },
+                    inv.scanning,
+                    p,
+                ) && !inv.scanning
+                {
+                    trigger_device_scan(self.device_inv.clone(), ctx.clone());
+                }
+                if action_btn(
+                    ui,
+                    if ja { "OS 設定" } else { "OS SETTINGS" },
+                    false,
+                    p,
+                ) {
+                    open_os_settings_for_category(self.device_cat);
+                }
+                if action_btn(
+                    ui,
+                    if cfg!(windows) {
+                        if ja { "デバイスマネージャー" } else { "DEV MGMT" }
+                    } else if ja {
+                        "システム情報"
+                    } else {
+                        "SYS INFO"
+                    },
+                    false,
+                    p,
+                ) {
+                    open_device_manager();
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+
+        // 2. Category-Specific Interactive Stage Widgets!
+        match self.device_cat {
+            DeviceCategory::Network => {
+                // Interactive Network Utility Strip (Ping Latency Test + DNS Flush + Active Adapters)
+                adaptive_section_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Ping:").size(11.0).color(p.ink_dim));
+                        ui.add(
+                            TextEdit::singleline(&mut self.ping_host_input)
+                                .font(FontId::monospace(11.0))
+                                .desired_width(136.0)
+                                .hint_text("1.1.1.1"),
+                        );
+                        if action_btn(
+                            ui,
+                            if inv.ping.running {
+                                if ja { "測定中..." } else { "PINGING..." }
+                            } else if ja {
+                                "疎通テスト"
+                            } else {
+                                "PING"
+                            },
+                            inv.ping.running,
+                            p,
+                        ) && !inv.ping.running
+                        {
+                            run_ping_test(self.device_inv.clone(), self.ping_host_input.clone(), ctx.clone());
+                        }
+                        if !inv.ping.summary.is_empty() {
+                            let col = if inv.ping.latency_ms.is_some() { p.accent } else if inv.ping.running { p.ink_mid } else { p.danger };
+                            ui.label(RichText::new(&inv.ping.summary).monospace().size(11.0).strong().color(col));
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if action_btn(ui, if ja { "DNS キャッシュクリア" } else { "FLUSH DNS" }, false, p) {
+                                match flush_dns_cache() {
+                                    Ok(m) => self.notify(m),
+                                    Err(e) => self.notify(e),
+                                }
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "↓ {}  ·  ↑ {}  ·  {} sockets",
+                                    format_rate_kbs(snap.net_rx_kbs),
+                                    format_rate_kbs(snap.net_tx_kbs),
+                                    snap.sockets.len()
+                                ))
+                                .monospace()
+                                .size(10.5)
+                                .color(p.ink_mid),
+                            );
+                        });
+                    });
+
+                    // Active network adapters quick strip (clickable to inspect/copy IP)
+                    if !inv.net_adapters.is_empty() {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for na in inv.net_adapters.iter().filter(|a| a.connected).take(4) {
+                                let tag = if na.is_wifi {
+                                    format!(
+                                        "Wi-Fi {} · {}{}",
+                                        na.ssid.as_deref().unwrap_or(&na.name),
+                                        if na.ipv4.is_empty() { "—" } else { &na.ipv4 },
+                                        na.signal_pct.map(|s| format!(" ({}%)", s)).unwrap_or_default()
+                                    )
+                                } else {
+                                    format!(
+                                        "LAN {} · {} · {}",
+                                        na.name,
+                                        if na.ipv4.is_empty() { "—" } else { &na.ipv4 },
+                                        na.link_speed
+                                    )
+                                };
+                                let id = format!("NET:{}", na.name);
+                                let sel = self.selected_device_id.as_deref() == Some(id.as_str());
+                                if toggle_btn(ui, &tag, sel, p) {
+                                    self.selected_device_id = Some(id);
+                                }
+                            }
+                        });
+                    }
+                });
+                ui.add_space(8.0);
+
+                // Split: Left = Full Live TCP/UDP Sockets DataGrid, Right = Selected Adapter / Throughput Inspector
+                let split_h = ui.available_height().max(220.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), split_h),
+                    Layout::left_to_right(Align::Min),
+                    |ui| {
+                        let total_w = ui.available_width();
+                        let left_w = (total_w * 0.62).max(320.0);
+                        let right_w = (total_w - left_w - 12.0).max(240.0);
+
+                        ui.vertical(|ui| {
+                            ui.set_width(left_w);
+                            ui.set_height(split_h);
+                            self.render_network_left(ui, ctx, snap, p);
+                        });
+                        ui.add_space(12.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(right_w);
+                            ui.set_height(split_h);
+                            ScrollArea::vertical()
+                                .id_salt("devices_net_insp_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    if let Some(sel_id) = &self.selected_device_id {
+                                        if let Some(dev) = inv.devices.iter().find(|d| &d.id == sel_id) {
+                                            self.render_device_detail_card(ui, ctx, dev, p);
+                                            ui.add_space(10.0);
+                                        }
+                                    }
+                                    self.render_network_inspector(ui, snap, p);
+                                });
+                        });
+                    },
+                );
+                return;
+            }
+            DeviceCategory::Display if !inv.monitors.is_empty() => {
+                // Interactive Multi-Monitor Spatial Layout Canvas!
+                adaptive_section_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        section_heading(ui, "MULTI-DISPLAY LAYOUT", if ja { "ディスプレイ配置プレビュー" } else { "Display Arrangement" }, p);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{} 台接続中", inv.monitors.len()))
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(p.ink_dim),
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 126.0), Sense::click());
+                    let pt = ui.painter_at(rect);
+                    pt.rect(rect.shrink(0.5), Rounding::same(p.radius), p.well, Stroke::new(1.0_f32, p.hairline));
+                    let hover = resp.hover_pos();
+                    let clicked = if resp.clicked() { resp.interact_pointer_pos().or(hover) } else { None };
+                    if let Some(id) = draw_monitor_arrangement(&pt, rect.shrink(12.0), &inv.monitors, self.selected_device_id.as_deref(), hover, clicked, p) {
+                        self.selected_device_id = Some(id);
+                    }
+                });
+                ui.add_space(8.0);
+            }
+            DeviceCategory::Input => {
+                // Interactive Mouse Polling Rate (Hz) & Key Input Test Pad!
+                adaptive_section_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        section_heading(ui, "INPUT TEST PAD", if ja { "マウス ポーリングレート (Hz) ＆ キーテスト" } else { "Mouse Polling Rate & Key Tester" }, p);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{:.0} Hz  ·  KEY: {}",
+                                    self.mouse_poll_hz,
+                                    if self.last_key_pressed.is_empty() { "—" } else { &self.last_key_pressed }
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .strong()
+                                .color(p.accent),
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 88.0), Sense::hover());
+                    let pt = ui.painter_at(rect);
+                    pt.rect(rect.shrink(0.5), Rounding::same(p.radius), p.well, Stroke::new(1.0_f32, if resp.hovered() { p.accent } else { p.hairline }));
+                    if let Some(pos) = resp.hover_pos() {
+                        ctx.request_repaint();
+                        if self.mouse_last_pos != Some(pos) {
+                            self.mouse_last_pos = Some(pos);
+                            let now = Instant::now();
+                            self.mouse_poll_times.push_back(now);
+                            while let Some(&front) = self.mouse_poll_times.front() {
+                                if now.duration_since(front) > Duration::from_millis(500) {
+                                    self.mouse_poll_times.pop_front();
+                                } else {
+                                    break;
+                                }
+                            }
+                            if self.mouse_poll_times.len() >= 2 {
+                                let span = now.duration_since(*self.mouse_poll_times.front().unwrap()).as_secs_f32().max(0.05);
+                                self.mouse_poll_hz = ((self.mouse_poll_times.len() - 1) as f32 / span).min(8000.0);
+                            }
+                        }
+                        pt.circle_stroke(pos, 10.0, Stroke::new(1.4_f32, p.accent));
+                        pt.line_segment([Pos2::new(rect.min.x, pos.y), Pos2::new(rect.max.x, pos.y)], Stroke::new(0.7_f32, with_alpha(p.accent, 90)));
+                        pt.line_segment([Pos2::new(pos.x, rect.min.y), Pos2::new(pos.x, rect.max.y)], Stroke::new(0.7_f32, with_alpha(p.accent, 90)));
+                    }
+                    ctx.input(|i| {
+                        for ev in &i.events {
+                            if let egui::Event::Key { key, pressed: true, .. } = ev {
+                                self.last_key_pressed = format!("{:?}", key);
+                            }
+                        }
+                    });
+                    pt.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        if ja { "このエリア内でマウスを動かすとリアルタイム計測します" } else { "Move mouse here to measure live polling rate (Hz) & press any key" },
+                        FontId::proportional(10.5),
+                        p.ink_dim,
+                    );
+                });
+                ui.add_space(8.0);
+            }
+            DeviceCategory::Gaming => {
+                // Live XInput Gamepad Interactive Visualizer + Rumble Test!
+                let pads = poll_xinput_gamepads();
+                if !pads.is_empty() {
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                }
+                adaptive_section_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        section_heading(ui, "LIVE GAMEPAD TESTER", if ja { "コントローラ ライブテスター (XInput)" } else { "Live Gamepad Tester (XInput)" }, p);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{} 台アクティブ", pads.len()))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(if pads.is_empty() { p.ink_dim } else { p.accent }),
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                    if pads.is_empty() {
+                        ui.label(
+                            RichText::new(if ja {
+                                "XInput 対応コントローラを接続すると、スティック・トリガー・ボタン入力とバイブレーションテストがここに表示されます。"
+                            } else {
+                                "Connect an XInput controller (Xbox / compatible) to test sticks, triggers, buttons, battery & rumble live."
+                            })
+                            .size(11.0)
+                            .color(p.ink_dim),
+                        );
+                    } else {
+                        for pad in &pads {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("CONTROLLER #{}  ·  {}", pad.slot + 1, pad.battery_label))
+                                        .monospace()
+                                        .size(11.0)
+                                        .strong()
+                                        .color(p.ink),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if action_btn(ui, if ja { "バイブレーションテスト" } else { "RUMBLE TEST" }, false, p) {
+                                        rumble_xinput_gamepad(pad.slot);
+                                        self.notify(if ja { "振動テストを送信しました" } else { "RUMBLE PULSE SENT" });
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 92.0), Sense::hover());
+                            draw_gamepad_telemetry(&ui.painter_at(rect), rect, pad, p);
+                            ui.add_space(4.0);
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+            }
+            DeviceCategory::Audio => {
+                ui.horizontal(|ui| {
+                    if action_btn(ui, if ja { "テスト音を再生" } else { "PLAY TEST CHIME" }, false, p) {
+                        play_audio_test_tone();
+                        self.notify(if ja { "システムテスト音を再生しました" } else { "PLAYED TEST TONE" });
+                    }
+                    if action_btn(ui, if ja { "サウンド設定を開く" } else { "SOUND SETTINGS" }, false, p) {
+                        open_os_settings_for_category(DeviceCategory::Audio);
+                    }
+                });
+                ui.add_space(6.0);
+            }
+            _ => {}
+        }
+
+        // 3. Master-Detail Split: Left = Searchable Device List, Right = Selected Device Inspector + Plug/Unplug Log
+        let split_h = ui.available_height().max(220.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), split_h),
+            Layout::left_to_right(Align::Min),
+            |ui| {
+                let total_w = ui.available_width();
+                let left_w = (total_w * 0.58).max(300.0);
+                let right_w = (total_w - left_w - 12.0).max(240.0);
+
+                // Left: Search + Device Table
+                ui.vertical(|ui| {
+                    ui.set_width(left_w);
+                    ui.set_height(split_h);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.device_query)
+                                .font(FontId::proportional(11.5))
+                                .desired_width((left_w - 110.0).max(120.0))
+                                .hint_text(if ja { "機器名・メーカー・VID/PID で検索..." } else { "Search device, vendor, VID/PID..." }),
+                        );
+                        if !self.device_query.is_empty() && compact_btn(ui, "×", p) {
+                            self.device_query.clear();
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    let q = self.device_query.trim().to_lowercase();
+                    let filtered: Vec<&DeviceEntry> = inv
+                        .devices
+                        .iter()
+                        .filter(|d| {
+                            if self.device_cat != DeviceCategory::All && d.category != self.device_cat {
+                                return false;
+                            }
+                            if q.is_empty() {
+                                return true;
+                            }
+                            d.name.to_lowercase().contains(&q)
+                                || d.manufacturer.to_lowercase().contains(&q)
+                                || d.sub_kind.to_lowercase().contains(&q)
+                                || d.vid_pid.as_deref().unwrap_or("").to_lowercase().contains(&q)
+                        })
+                        .collect();
+
+                    egui::Frame::none()
+                        .fill(p.card)
+                        .stroke(Stroke::new(1.0_f32, p.hairline))
+                        .rounding(Rounding::same(p.card_radius))
+                        .inner_margin(egui::Margin::same(1.0))
+                        .show(ui, |ui| {
+                            let w = ui.available_width();
+                            let row_h = 34.0_f32;
+                            ScrollArea::vertical()
+                                .id_salt("devices_list_scroll")
+                                .auto_shrink([false, false])
+                                .show_rows(ui, row_h, filtered.len().max(1), |ui, range| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    if filtered.is_empty() {
+                                        ui.add_space(24.0);
+                                        ui.vertical_centered(|ui| {
+                                            ui.label(
+                                                RichText::new(if inv.scanning {
+                                                    if ja { "機器を検出中..." } else { "Scanning devices..." }
+                                                } else if ja {
+                                                    "該当する機器が見つかりませんでした"
+                                                } else {
+                                                    "No matching devices found"
+                                                })
+                                                .size(11.5)
+                                                .color(p.ink_dim),
+                                            );
+                                        });
+                                        return;
+                                    }
+                                    for idx in range {
+                                        let Some(dev) = filtered.get(idx) else { continue };
+                                        let is_sel = self.selected_device_id.as_deref() == Some(dev.id.as_str());
+                                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
+                                        if resp.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if resp.clicked() {
+                                            self.selected_device_id = Some(dev.id.clone());
+                                        }
+                                        let pt = ui.painter_at(rect);
+                                        if is_sel {
+                                            pt.rect_filled(rect, Rounding::ZERO, p.selected_row);
+                                        } else if resp.hovered() {
+                                            pt.rect_filled(rect, Rounding::ZERO, p.hover);
+                                        } else if idx % 2 == 1 {
+                                            pt.rect_filled(rect, Rounding::ZERO, p.row_alt);
+                                        }
+                                        // Status indicator bar on left
+                                        pt.rect_filled(
+                                            Rect::from_min_size(Pos2::new(rect.min.x + 2.0, rect.min.y + 7.0), Vec2::new(3.0, row_h - 14.0)),
+                                            Rounding::same(1.5),
+                                            if dev.connected { p.accent } else { p.hairline },
+                                        );
+                                        pt.text(
+                                            Pos2::new(rect.min.x + 12.0, rect.min.y + 11.5),
+                                            Align2::LEFT_CENTER,
+                                            truncate_str(&dev.name, 42),
+                                            FontId::proportional(11.5),
+                                            p.ink,
+                                        );
+                                        let sub = match (&dev.vid_pid, dev.battery_pct) {
+                                            (Some(vp), Some(b)) => format!("{}  ·  {}  ·  BAT {}%", dev.sub_kind, vp, b),
+                                            (Some(vp), None) => format!("{}  ·  {}  ·  {}", dev.sub_kind, dev.manufacturer, vp),
+                                            (None, Some(b)) => format!("{}  ·  {}  ·  BAT {}%", dev.sub_kind, dev.manufacturer, b),
+                                            (None, None) => format!("{}  ·  {}", dev.sub_kind, dev.manufacturer),
+                                        };
+                                        pt.text(
+                                            Pos2::new(rect.min.x + 12.0, rect.max.y - 9.0),
+                                            Align2::LEFT_CENTER,
+                                            truncate_str(&sub, 50),
+                                            FontId::monospace(8.5),
+                                            p.ink_dim,
+                                        );
+                                        let badge = if let Some(b) = dev.battery_pct {
+                                            format!("{}%", b)
+                                        } else {
+                                            dev.status.clone()
+                                        };
+                                        pt.text(
+                                            Pos2::new(rect.max.x - 10.0, rect.center().y),
+                                            Align2::RIGHT_CENTER,
+                                            badge,
+                                            FontId::monospace(9.5),
+                                            if dev.connected { p.accent } else { p.ink_dim },
+                                        );
+                                        pt.line_segment(
+                                            [rect.left_bottom(), rect.right_bottom()],
+                                            Stroke::new(0.8_f32, with_alpha(p.hairline, 110)),
+                                        );
+                                    }
+                                });
+                        });
+                });
+
+                ui.add_space(12.0);
+
+                // Right: Selected Device Inspector + Live Plug/Unplug History
+                ui.vertical(|ui| {
+                    ui.set_width(right_w);
+                    ui.set_height(split_h);
+                    ScrollArea::vertical()
+                        .id_salt("devices_detail_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let selected = self
+                                .selected_device_id
+                                .as_deref()
+                                .and_then(|id| inv.devices.iter().find(|d| d.id == id))
+                                .or_else(|| {
+                                    inv.devices
+                                        .iter()
+                                        .find(|d| self.device_cat == DeviceCategory::All || d.category == self.device_cat)
+                                });
+                            if let Some(dev) = selected {
+                                self.render_device_detail_card(ui, ctx, dev, p);
+                            } else {
+                                adaptive_section_frame(p).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    section_heading(ui, "DEVICE INSPECTOR", if ja { "機器詳細" } else { "Device Inspector" }, p);
+                                    ui.add_space(6.0);
+                                    ui.label(RichText::new(if ja { "左の一覧から機器を選択してください" } else { "Select a device from the list" }).size(11.0).color(p.ink_dim));
+                                });
+                            }
+
+                            if !inv.change_log.is_empty() {
+                                ui.add_space(10.0);
+                                adaptive_section_frame(p).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    section_heading(ui, "PLUG / UNPLUG LOG", if ja { "接続・切断ログ" } else { "Connect / Disconnect Log" }, p);
+                                    ui.add_space(6.0);
+                                    rule(ui, p);
+                                    for ev in inv.change_log.iter().take(12) {
+                                        let prefix = if ev.added { "+ 接続" } else { "- 切断" };
+                                        catalog_row(
+                                            ui,
+                                            &format!("{} {}", ev.timestamp.format("%H:%M:%S"), prefix),
+                                            &format!("{} ({})", ev.name, ev.category.label(ja)),
+                                            false,
+                                            p,
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                });
+            },
+        );
+    }
+
+    fn render_device_detail_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        dev: &DeviceEntry,
+        p: &Palette,
+    ) {
+        let ja = self.ja();
+        adaptive_section_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&dev.name).size(13.5).strong().color(p.ink));
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if compact_btn(ui, if ja { "情報をコピー" } else { "COPY INFO" }, p) {
+                    let mut text = format!("{}\n", dev.name);
+                    for (k, v) in &dev.detail_lines {
+                        text.push_str(&format!("{}: {}\n", k, v));
+                    }
+                    ctx.copy_text(text);
+                    self.notify(if ja { "機器情報をコピーしました" } else { "COPIED DEVICE INFO" });
+                }
+                if compact_btn(ui, if ja { "OS 設定を開く" } else { "OPEN SETTINGS" }, p) {
+                    open_os_settings_for_category(dev.category);
+                }
+            });
+            ui.add_space(6.0);
+            rule(ui, p);
+            for (k, v) in &dev.detail_lines {
+                if catalog_row(ui, k, v, true, p) {
+                    ctx.copy_text(v.clone());
+                    self.notify(format!("{} をコピーしました", k));
+                }
             }
         });
     }
@@ -6205,7 +7170,7 @@ impl TaskscopeApp {
                 }
             });
 
-        let modal_w = 590.0_f32.min(screen.width() - 48.0);
+        let modal_w = 640.0_f32.min(screen.width() - 48.0);
         egui::Area::new(egui::Id::new("settings_modal"))
             .order(egui::Order::Foreground)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -6214,14 +7179,14 @@ impl TaskscopeApp {
                     .fill(p.surface)
                     .stroke(Stroke::new(1.0_f32, p.rule_strong))
                     .rounding(Rounding::same(p.card_radius))
-                    .inner_margin(egui::Margin::same(24.0))
+                    .inner_margin(egui::Margin::same(22.0))
                     .show(ui, |ui| {
                         ui.set_width(modal_w);
 
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(if ja { "設定" } else { "Settings" })
-                                    .size(19.0)
+                                    .size(18.0)
                                     .strong()
                                     .color(p.ink),
                             );
@@ -6232,295 +7197,258 @@ impl TaskscopeApp {
                             });
                         });
 
-                        ui.add_space(12.0);
-                        rule(ui, p);
-                        ui.add_space(12.0);
+                        ui.add_space(10.0);
 
                         ScrollArea::vertical()
                             .id_salt("settings_body_scroll")
-                            .max_height((screen.height() - 190.0).max(360.0))
+                            .max_height((screen.height() - 180.0).max(380.0))
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
-                        section_heading(ui, "01 / APPEARANCE", if ja { "外観・言語" } else { "Appearance & language" }, p);
-                        ui.add_space(8.0);
+                                // Section 01: Appearance
+                                adaptive_section_frame(p).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    section_heading(ui, "01 / APPEARANCE", if ja { "外観・表示" } else { "Appearance" }, p);
+                                    ui.add_space(8.0);
+                                    rule(ui, p);
 
-                        setting_row(ui, if ja { "言語" } else { "LANGUAGE" }, p, |ui| {
-                            for &lang in Language::all() {
-                                if toggle_btn(ui, lang.label(), self.store.settings.language == lang, p) {
-                                    self.store.settings.language = lang;
-                                    self.store.save();
-                                }
-                            }
-                        });
+                                    setting_row(ui, if ja { "言語" } else { "LANGUAGE" }, p, |ui| {
+                                        for &lang in Language::all() {
+                                            if toggle_btn(ui, lang.label(), self.store.settings.language == lang, p) {
+                                                self.store.settings.language = lang;
+                                                self.store.save();
+                                            }
+                                        }
+                                    });
 
-                        setting_row(ui, if ja { "テーマ" } else { "THEME" }, p, |ui| {
-                            for &tk in ThemeKind::all() {
-                                if toggle_btn(ui, tk.label(ja), self.store.settings.theme == tk, p) {
-                                    self.apply_theme_and_save(ctx, tk);
-                                }
-                            }
-                        });
+                                    setting_row(ui, if ja { "テーマ" } else { "THEME" }, p, |ui| {
+                                        for &tk in ThemeKind::all() {
+                                            if toggle_btn(ui, tk.label(ja), self.store.settings.theme == tk, p) {
+                                                self.apply_theme_and_save(ctx, tk);
+                                            }
+                                        }
+                                    });
 
-                        setting_row(ui, if ja { "フォント" } else { "FONT" }, p, |ui| {
-                            for &fp in FontPreset::all() {
-                                if toggle_btn(ui, fp.label(), self.store.settings.font_preset == fp, p) {
-                                    self.store.settings.font_preset = fp;
-                                    apply_fonts(ctx, fp);
-                                    self.store.save();
-                                }
-                            }
-                        });
+                                    setting_row(ui, if ja { "フォント" } else { "FONT" }, p, |ui| {
+                                        for &fp in FontPreset::all() {
+                                            if toggle_btn(ui, fp.label(), self.store.settings.font_preset == fp, p) {
+                                                self.store.settings.font_preset = fp;
+                                                apply_fonts(ctx, fp);
+                                                self.store.save();
+                                            }
+                                        }
+                                    });
 
-                        ui.add_space(10.0);
-                        rule(ui, p);
-                        ui.add_space(12.0);
+                                    setting_row(ui, if ja { "ウィンドウ" } else { "WINDOW" }, p, |ui| {
+                                        if toggle_btn(
+                                            ui,
+                                            if ja { "常に最前面" } else { "Always on top" },
+                                            self.store.settings.always_on_top,
+                                            p,
+                                        ) {
+                                            self.store.settings.always_on_top = !self.store.settings.always_on_top;
+                                            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
+                                                if self.store.settings.always_on_top {
+                                                    WindowLevel::AlwaysOnTop
+                                                } else {
+                                                    WindowLevel::Normal
+                                                },
+                                            ));
+                                            self.store.save();
+                                        }
+                                        if toggle_btn(
+                                            ui,
+                                            if ja { "プライバシーマスク" } else { "Privacy mask" },
+                                            self.store.settings.privacy_mask,
+                                            p,
+                                        ) {
+                                            self.store.settings.privacy_mask = !self.store.settings.privacy_mask;
+                                            self.store.save();
+                                        }
+                                    });
+                                });
 
-                        section_heading(ui, "02 / BEHAVIOR", if ja { "更新・動作" } else { "Sampling & safety" }, p);
-                        ui.add_space(8.0);
+                                ui.add_space(10.0);
 
-                        setting_row(ui, if ja { "更新間隔" } else { "REFRESH" }, p, |ui| {
-                            for &rr in RefreshRate::all() {
-                                if toggle_btn(ui, rr.label(ja), self.store.settings.refresh_rate == rr, p) {
-                                    self.store.settings.refresh_rate = rr;
-                                    self.store.save();
-                                    self.sync_worker_settings();
-                                }
-                            }
-                        });
+                                // Section 02: Monitoring & Hardware
+                                adaptive_section_frame(p).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    section_heading(ui, "02 / HARDWARE & MONITORING", if ja { "モニタリング・ハードウェア" } else { "Hardware & Monitoring" }, p);
+                                    ui.add_space(8.0);
+                                    rule(ui, p);
 
-                        setting_row(ui, if ja { "オプション" } else { "OPTIONS" }, p, |ui| {
-                            if toggle_btn(
-                                ui,
-                                if ja { "終了前に2段階確認" } else { "2-step kill" },
-                                self.store.settings.confirm_before_kill,
-                                p,
-                            ) {
-                                self.store.settings.confirm_before_kill = !self.store.settings.confirm_before_kill;
-                                self.store.save();
-                            }
-                            if toggle_btn(
-                                ui,
-                                if ja { "常に最前面" } else { "Always on top" },
-                                self.store.settings.always_on_top,
-                                p,
-                            ) {
-                                self.store.settings.always_on_top = !self.store.settings.always_on_top;
-                                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
-                                    if self.store.settings.always_on_top {
-                                        WindowLevel::AlwaysOnTop
-                                    } else {
-                                        WindowLevel::Normal
-                                    },
-                                ));
-                                self.store.save();
-                            }
-                            if toggle_btn(
-                                ui,
-                                if ja { "プライバシーマスク" } else { "Privacy mask" },
-                                self.store.settings.privacy_mask,
-                                p,
-                            ) {
-                                self.store.settings.privacy_mask = !self.store.settings.privacy_mask;
-                                self.store.save();
-                            }
-                        });
+                                    setting_row(ui, if ja { "PC 形状 (ハードウェア図)" } else { "CHASSIS TYPE" }, p, |ui| {
+                                        for &ff in ChassisFormFactor::all() {
+                                            if toggle_btn(ui, ff.label(ja), self.store.settings.chassis_form == ff, p) {
+                                                self.store.settings.chassis_form = ff;
+                                                self.selected_chassis_part = None;
+                                                self.store.save();
+                                            }
+                                        }
+                                    });
 
-                        ui.add_space(10.0);
-                        rule(ui, p);
-                        ui.add_space(12.0);
+                                    setting_row(ui, if ja { "更新間隔" } else { "REFRESH RATE" }, p, |ui| {
+                                        for &rr in RefreshRate::all() {
+                                            if toggle_btn(ui, rr.label(ja), self.store.settings.refresh_rate == rr, p) {
+                                                self.store.settings.refresh_rate = rr;
+                                                self.store.save();
+                                                self.sync_worker_settings();
+                                            }
+                                        }
+                                    });
 
-                        section_heading(ui, "03 / ALERTS", if ja { "アラートしきい値" } else { "Resource alerts" }, p);
-                        ui.add_space(8.0);
+                                    setting_row(ui, if ja { "電気代単価 (/kWh)" } else { "POWER RATE" }, p, |ui| {
+                                        for rate in [27.0_f32, 31.0, 36.0, 40.0] {
+                                            let active = (self.store.settings.electricity_yen_per_kwh - rate).abs() < 0.5;
+                                            if toggle_btn(ui, &format!("{:.0}円", rate), active, p) {
+                                                self.store.settings.electricity_yen_per_kwh = rate;
+                                                self.store.save();
+                                            }
+                                        }
+                                    });
 
-                        setting_row(ui, if ja { "CPU 警告" } else { "CPU ALERT" }, p, |ui| {
-                            for v in [70.0_f32, 85.0, 95.0] {
-                                if toggle_btn(
-                                    ui,
-                                    &format!("{:.0}%", v),
-                                    (self.store.settings.cpu_alert_pct - v).abs() < 0.5,
-                                    p,
-                                ) {
-                                    self.store.settings.cpu_alert_pct = v;
-                                    self.store.save();
-                                    self.sync_worker_settings();
-                                }
-                            }
-                        });
-                        setting_row(ui, if ja { "メモリ警告" } else { "RAM ALERT" }, p, |ui| {
-                            for v in [80.0_f32, 88.0, 95.0] {
-                                if toggle_btn(
-                                    ui,
-                                    &format!("{:.0}%", v),
-                                    (self.store.settings.ram_alert_pct - v).abs() < 0.5,
-                                    p,
-                                ) {
-                                    self.store.settings.ram_alert_pct = v;
-                                    self.store.save();
-                                    self.sync_worker_settings();
-                                }
-                            }
-                        });
+                                    setting_row(ui, if ja { "CPU 警告しきい値" } else { "CPU ALERT" }, p, |ui| {
+                                        for v in [70.0_f32, 85.0, 95.0] {
+                                            if toggle_btn(
+                                                ui,
+                                                &format!("{:.0}%", v),
+                                                (self.store.settings.cpu_alert_pct - v).abs() < 0.5,
+                                                p,
+                                            ) {
+                                                self.store.settings.cpu_alert_pct = v;
+                                                self.store.save();
+                                                self.sync_worker_settings();
+                                            }
+                                        }
+                                    });
 
-                        ui.add_space(10.0);
-                        rule(ui, p);
-                        ui.add_space(12.0);
+                                    setting_row(ui, if ja { "メモリ警告しきい値" } else { "RAM ALERT" }, p, |ui| {
+                                        for v in [80.0_f32, 88.0, 95.0] {
+                                            if toggle_btn(
+                                                ui,
+                                                &format!("{:.0}%", v),
+                                                (self.store.settings.ram_alert_pct - v).abs() < 0.5,
+                                                p,
+                                            ) {
+                                                self.store.settings.ram_alert_pct = v;
+                                                self.store.save();
+                                                self.sync_worker_settings();
+                                            }
+                                        }
+                                    });
 
-                        section_heading(
-                            ui,
-                            "04 / VERSION & UPDATE",
-                            if ja { "バージョン情報・アップデート" } else { "Version & Updates" },
-                            p,
-                        );
-                        ui.add_space(8.0);
+                                    setting_row(ui, if ja { "安全確認" } else { "SAFETY" }, p, |ui| {
+                                        if toggle_btn(
+                                            ui,
+                                            if ja { "終了前に2段階確認" } else { "2-step kill confirm" },
+                                            self.store.settings.confirm_before_kill,
+                                            p,
+                                        ) {
+                                            self.store.settings.confirm_before_kill = !self.store.settings.confirm_before_kill;
+                                            self.store.save();
+                                        }
+                                    });
+                                });
 
-                        let upd_status = self
-                            .updater
-                            .lock()
-                            .map(|u| u.status.clone())
-                            .unwrap_or(UpdateStatus::Idle);
+                                ui.add_space(10.0);
 
-                        setting_row(ui, if ja { "バージョン" } else { "VERSION" }, p, |ui| {
-                            ui.label(
-                                RichText::new(format!("TASKSCOPE v{}", CURRENT_VERSION))
-                                    .monospace()
-                                    .size(11.5)
-                                    .strong()
-                                    .color(p.ink),
-                            );
-                            ui.add_space(8.0);
-                            match &upd_status {
-                                UpdateStatus::Idle => {
-                                    ui.label(
-                                        RichText::new(if ja { "未確認" } else { "Not checked" })
-                                            .size(10.5)
-                                            .color(p.ink_dim),
+                                // Section 03: Version & Update
+                                adaptive_section_frame(p).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    section_heading(
+                                        ui,
+                                        "03 / VERSION & UPDATE",
+                                        if ja { "バージョン情報・アップデート" } else { "Version & Updates" },
+                                        p,
                                     );
-                                }
-                                UpdateStatus::Checking => {
-                                    ui.label(
-                                        RichText::new(if ja { "確認中..." } else { "Checking..." })
-                                            .size(11.0)
-                                            .color(p.ink_dim),
-                                    );
-                                }
-                                UpdateStatus::UpToDate { checked_at } => {
-                                    ui.label(
-                                        RichText::new(if ja {
-                                            format!("最新バージョンです ({})", checked_at.format("%H:%M"))
-                                        } else {
-                                            format!("Up to date ({})", checked_at.format("%H:%M"))
-                                        })
-                                        .size(11.0)
-                                        .color(p.ink_mid),
-                                    );
-                                }
-                                UpdateStatus::Available(info) => {
-                                    ui.label(
-                                        RichText::new(if ja {
-                                            format!("{} が利用可能！", info.tag_name)
-                                        } else {
-                                            format!("{} available!", info.tag_name)
-                                        })
-                                        .size(11.5)
-                                        .strong()
-                                        .color(p.accent),
-                                    );
-                                }
-                                UpdateStatus::Downloading { downloaded, total, .. } => {
-                                    let pct = if *total > 0 {
-                                        (*downloaded as f64 / *total as f64 * 100.0).min(100.0)
-                                    } else {
-                                        0.0
-                                    };
-                                    ui.label(
-                                        RichText::new(if ja {
-                                            format!("ダウンロード中... {:.0}%", pct)
-                                        } else {
-                                            format!("Downloading... {:.0}%", pct)
-                                        })
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(p.accent),
-                                    );
-                                }
-                                UpdateStatus::Applying { version } => {
-                                    ui.label(
-                                        RichText::new(if ja {
-                                            format!("v{} を適用して再起動中...", version)
-                                        } else {
-                                            format!("Applying v{} and restarting...", version)
-                                        })
-                                        .size(11.0)
-                                        .color(p.accent),
-                                    );
-                                }
-                                UpdateStatus::Error(err) => {
-                                    ui.label(RichText::new(err).size(10.5).color(p.danger));
-                                }
-                            }
-                        });
+                                    ui.add_space(8.0);
+                                    rule(ui, p);
 
-                        setting_row(ui, if ja { "アップデート" } else { "UPDATE" }, p, |ui| {
-                            let is_busy = matches!(
-                                upd_status,
-                                UpdateStatus::Checking
-                                    | UpdateStatus::Downloading { .. }
-                                    | UpdateStatus::Applying { .. }
-                            );
-                            if !is_busy
-                                && action_btn(
-                                    ui,
-                                    if ja { "アプデ確認" } else { "CHECK UPDATE" },
-                                    false,
-                                    p,
-                                )
-                            {
-                                check_for_updates(self.updater.clone(), ctx.clone(), false);
-                            }
-                            if let UpdateStatus::Available(info) = upd_status.clone() {
-                                if action_btn(
-                                    ui,
-                                    if ja { "今すぐアプデして再起動" } else { "UPDATE & RESTART" },
-                                    true,
-                                    p,
-                                ) {
-                                    self.settings_open = false;
-                                    self.update_modal_open = true;
-                                    download_and_install(self.updater.clone(), info, ctx.clone());
-                                }
-                                if action_btn(
-                                    ui,
-                                    if ja { "変更点" } else { "NOTES" },
-                                    false,
-                                    p,
-                                ) {
-                                    self.settings_open = false;
-                                    self.update_modal_open = true;
-                                }
-                            }
-                            if action_btn(ui, "GitHub Release", false, p) {
-                                open_releases_page();
-                            }
-                        });
+                                    let upd_status = self
+                                        .updater
+                                        .lock()
+                                        .map(|u| u.status.clone())
+                                        .unwrap_or(UpdateStatus::Idle);
 
-                        setting_row(ui, if ja { "自動確認" } else { "AUTO CHECK" }, p, |ui| {
-                            if toggle_btn(
-                                ui,
-                                if ja { "起動時にアプデを確認" } else { "Check on startup" },
-                                self.store.settings.auto_check_updates,
-                                p,
-                            ) {
-                                self.store.settings.auto_check_updates =
-                                    !self.store.settings.auto_check_updates;
-                                self.store.save();
-                            }
-                        });
-                        });
+                                    setting_row(ui, if ja { "現在のバージョン" } else { "VERSION" }, p, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("TASKSCOPE v{}", CURRENT_VERSION))
+                                                .monospace()
+                                                .size(11.5)
+                                                .strong()
+                                                .color(p.ink),
+                                        );
+                                        ui.add_space(8.0);
+                                        match &upd_status {
+                                            UpdateStatus::Idle => {
+                                                ui.label(RichText::new(if ja { "未確認" } else { "Not checked" }).size(10.5).color(p.ink_dim));
+                                            }
+                                            UpdateStatus::Checking => {
+                                                ui.label(RichText::new(if ja { "確認中..." } else { "Checking..." }).size(10.5).color(p.ink_dim));
+                                            }
+                                            UpdateStatus::UpToDate { checked_at } => {
+                                                ui.label(
+                                                    RichText::new(if ja {
+                                                        format!("最新です ({})", checked_at.format("%H:%M"))
+                                                    } else {
+                                                        format!("Up to date ({})", checked_at.format("%H:%M"))
+                                                    })
+                                                    .size(10.5)
+                                                    .color(p.ink_mid),
+                                                );
+                                            }
+                                            UpdateStatus::Available(info) => {
+                                                ui.label(RichText::new(format!("{} 利用可能", info.tag_name)).size(11.0).strong().color(p.accent));
+                                            }
+                                            UpdateStatus::Downloading { downloaded, total, .. } => {
+                                                let pct = if *total > 0 { (*downloaded as f64 / *total as f64 * 100.0).min(100.0) } else { 0.0 };
+                                                ui.label(RichText::new(format!("{:.0}%", pct)).monospace().size(11.0).color(p.accent));
+                                            }
+                                            UpdateStatus::Applying { version } => {
+                                                ui.label(RichText::new(format!("v{} 適用中...", version)).size(10.5).color(p.accent));
+                                            }
+                                            UpdateStatus::Error(err) => {
+                                                ui.label(RichText::new(err).size(10.0).color(p.danger));
+                                            }
+                                        }
+                                    });
+
+                                    setting_row(ui, if ja { "操作" } else { "ACTIONS" }, p, |ui| {
+                                        let is_busy = matches!(
+                                            upd_status,
+                                            UpdateStatus::Checking
+                                                | UpdateStatus::Downloading { .. }
+                                                | UpdateStatus::Applying { .. }
+                                        );
+                                        if !is_busy && action_btn(ui, if ja { "アプデ確認" } else { "CHECK UPDATE" }, false, p) {
+                                            check_for_updates(self.updater.clone(), ctx.clone(), false);
+                                        }
+                                        if let UpdateStatus::Available(info) = upd_status.clone() {
+                                            if action_btn(ui, if ja { "今すぐアプデ" } else { "UPDATE NOW" }, true, p) {
+                                                self.settings_open = false;
+                                                self.update_modal_open = true;
+                                                download_and_install(self.updater.clone(), info, ctx.clone());
+                                            }
+                                        }
+                                        if action_btn(ui, "GitHub Release", false, p) {
+                                            open_releases_page();
+                                        }
+                                    });
+
+                                    setting_row(ui, if ja { "起動時チェック" } else { "AUTO CHECK" }, p, |ui| {
+                                        if toggle_btn(
+                                            ui,
+                                            if ja { "起動時にアプデを確認" } else { "Check on startup" },
+                                            self.store.settings.auto_check_updates,
+                                            p,
+                                        ) {
+                                            self.store.settings.auto_check_updates = !self.store.settings.auto_check_updates;
+                                            self.store.save();
+                                        }
+                                    });
+                                });
+                            });
 
                         ui.add_space(12.0);
-                        rule(ui, p);
-                        ui.add_space(12.0);
-
                         ui.horizontal(|ui| {
                             if action_btn(ui, if ja { "JSON 書き出し" } else { "EXPORT JSON" }, false, p) {
                                 self.export_json_snapshot();
@@ -6849,17 +7777,172 @@ fn setting_row(
     p: &Palette,
     content: impl FnOnce(&mut egui::Ui),
 ) {
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(112.0, 28.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.label(RichText::new(label).size(11.5).color(p.ink_mid));
-            },
+    let total_w = ui.available_width();
+    let label_w = 138.0_f32;
+    let ctrl_w = (total_w - label_w - 14.0).max(160.0);
+    egui::Frame::none()
+        .inner_margin(egui::Margin::symmetric(2.0, 6.0))
+        .show(ui, |ui| {
+            ui.set_width(total_w);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(label_w, 26.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_width(label_w);
+                        ui.set_max_width(label_w);
+                        ui.add(
+                            egui::Label::new(RichText::new(label).size(11.0).color(p.ink_mid))
+                                .truncate(),
+                        );
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ctrl_w, 26.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_min_width(ctrl_w);
+                        ui.set_max_width(ctrl_w);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                            content(ui);
+                        });
+                    },
+                );
+            });
+        });
+    rule(ui, p);
+}
+
+fn draw_monitor_arrangement(
+    painter: &egui::Painter,
+    area: Rect,
+    monitors: &[MonitorDisplayInfo],
+    selected_id: Option<&str>,
+    hover_pos: Option<Pos2>,
+    clicked_pos: Option<Pos2>,
+    p: &Palette,
+) -> Option<String> {
+    if monitors.is_empty() {
+        return None;
+    }
+    let min_x = monitors.iter().map(|m| m.x).min().unwrap_or(0) as f32;
+    let min_y = monitors.iter().map(|m| m.y).min().unwrap_or(0) as f32;
+    let max_x = monitors.iter().map(|m| m.x + m.width as i32).max().unwrap_or(1920) as f32;
+    let max_y = monitors.iter().map(|m| m.y + m.height as i32).max().unwrap_or(1080) as f32;
+    let span_w = (max_x - min_x).max(1.0);
+    let span_h = (max_y - min_y).max(1.0);
+    let scale = (area.width() / span_w).min(area.height() / span_h) * 0.92;
+    let draw_w = span_w * scale;
+    let draw_h = span_h * scale;
+    let ox = area.center().x - draw_w * 0.5;
+    let oy = area.center().y - draw_h * 0.5;
+
+    let mut clicked_out = None;
+    for (idx, m) in monitors.iter().enumerate() {
+        let r = Rect::from_min_size(
+            Pos2::new(ox + (m.x as f32 - min_x) * scale, oy + (m.y as f32 - min_y) * scale),
+            Vec2::new((m.width as f32 * scale).max(60.0), (m.height as f32 * scale).max(40.0)),
+        )
+        .shrink(2.0);
+        let id = format!("MON:{}", m.name);
+        let sel = selected_id == Some(id.as_str());
+        let hov = hover_pos.map(|hp| r.contains(hp)).unwrap_or(false);
+        if clicked_pos.map(|cp| r.contains(cp)).unwrap_or(false) {
+            clicked_out = Some(id);
+        }
+        painter.rect(
+            r,
+            Rounding::same(4.0),
+            if sel { p.selected_row } else if hov { p.hover } else { p.card },
+            Stroke::new(if sel || hov { 1.8_f32 } else { 1.1_f32 }, if sel || m.is_primary { p.accent } else { p.rule_strong }),
         );
-        ui.horizontal_wrapped(content);
-    });
-    ui.add_space(6.0);
+        painter.text(
+            Pos2::new(r.center().x, r.center().y - 10.0),
+            Align2::CENTER_CENTER,
+            format!("{}{}", idx + 1, if m.is_primary { " ★" } else { "" }),
+            FontId::monospace(12.0),
+            if m.is_primary { p.accent } else { p.ink },
+        );
+        painter.text(
+            Pos2::new(r.center().x, r.center().y + 7.0),
+            Align2::CENTER_CENTER,
+            format!("{}×{} {}Hz", m.width, m.height, m.refresh_hz),
+            FontId::monospace(8.5),
+            p.ink_mid,
+        );
+    }
+    clicked_out
+}
+
+fn draw_gamepad_telemetry(
+    painter: &egui::Painter,
+    rect: Rect,
+    pad: &crate::devices::GamepadLiveState,
+    p: &Palette,
+) {
+    painter.rect(rect.shrink(0.5), Rounding::same(p.radius), p.well, Stroke::new(1.0_f32, p.hairline));
+    let cy = rect.center().y;
+    let sr = 28.0_f32;
+
+    // Left & Right Analog Stick Crosshairs
+    for (i, (label, sx, sy)) in [("L", pad.lx, pad.ly), ("R", pad.rx, pad.ry)].iter().enumerate() {
+        let c = Pos2::new(rect.min.x + 52.0 + i as f32 * 82.0, cy);
+        painter.circle(c, sr, p.card, Stroke::new(1.0_f32, p.rule_strong));
+        painter.line_segment([Pos2::new(c.x - sr, c.y), Pos2::new(c.x + sr, c.y)], Stroke::new(0.6_f32, p.hairline));
+        painter.line_segment([Pos2::new(c.x, c.y - sr), Pos2::new(c.x, c.y + sr)], Stroke::new(0.6_f32, p.hairline));
+        let dot = Pos2::new(c.x + sx * (sr - 5.0), c.y - sy * (sr - 5.0));
+        painter.circle_filled(dot, 5.0, p.accent);
+        painter.text(Pos2::new(c.x, rect.max.y - 9.0), Align2::CENTER_CENTER, *label, FontId::monospace(8.5), p.ink_dim);
+    }
+
+    // LT & RT Trigger Bars
+    for (i, (lbl, val)) in [("LT", pad.lt), ("RT", pad.rt)].iter().enumerate() {
+        let bx = rect.min.x + 196.0 + i as f32 * 30.0;
+        let bar = Rect::from_min_size(Pos2::new(bx, rect.min.y + 12.0), Vec2::new(16.0, rect.height() - 32.0));
+        painter.rect(bar, Rounding::same(2.0), p.card, Stroke::new(0.9_f32, p.hairline));
+        let fh = (bar.height() - 2.0) * val.clamp(0.0, 1.0);
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(bar.min.x + 1.0, bar.max.y - 1.0 - fh), Pos2::new(bar.max.x - 1.0, bar.max.y - 1.0)),
+            Rounding::same(1.0),
+            p.accent,
+        );
+        painter.text(Pos2::new(bar.center().x, rect.max.y - 9.0), Align2::CENTER_CENTER, *lbl, FontId::monospace(8.5), p.ink_dim);
+    }
+
+    // Buttons Grid (A B X Y LB RB START BACK D-PAD)
+    let btns: [(&str, u16); 12] = [
+        ("A", 0x1000), ("B", 0x2000), ("X", 0x4000), ("Y", 0x8000),
+        ("LB", 0x0100), ("RB", 0x0200), ("START", 0x0010), ("BACK", 0x0020),
+        ("↑", 0x0001), ("↓", 0x0002), ("←", 0x0004), ("→", 0x0008),
+    ];
+    let bx0 = rect.min.x + 266.0;
+    for (idx, (lbl, mask)) in btns.iter().enumerate() {
+        let col = idx % 6;
+        let row = idx / 6;
+        let br = Rect::from_min_size(
+            Pos2::new(bx0 + col as f32 * 52.0, rect.min.y + 16.0 + row as f32 * 32.0),
+            Vec2::new(46.0, 24.0),
+        );
+        if br.max.x > rect.max.x - 6.0 {
+            continue;
+        }
+        let pressed = (pad.buttons & mask) != 0;
+        painter.rect(
+            br,
+            Rounding::same(4.0),
+            if pressed { p.accent } else { p.card },
+            Stroke::new(1.0_f32, if pressed { p.accent } else { p.hairline }),
+        );
+        painter.text(
+            br.center(),
+            Align2::CENTER_CENTER,
+            *lbl,
+            FontId::monospace(9.5),
+            if pressed { p.accent_fg } else { p.ink_mid },
+        );
+    }
 }
 
 fn window_ctrl_btn(ui: &mut egui::Ui, glyph: &str, is_close: bool, p: &Palette) -> bool {

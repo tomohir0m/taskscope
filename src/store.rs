@@ -35,6 +35,7 @@ impl Language {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChassisFormFactor {
+    Auto,
     DesktopAtx,
     Laptop,
     MacMini,
@@ -47,14 +48,22 @@ pub enum ChassisFormFactor {
 
 impl Default for ChassisFormFactor {
     fn default() -> Self {
-        crate::hardware::detect_default_chassis_form()
+        Self::Auto
     }
 }
 
 impl ChassisFormFactor {
+    pub fn resolve(self) -> Self {
+        match self {
+            Self::Auto => crate::hardware::detect_default_chassis_form(),
+            other => other,
+        }
+    }
+
     pub fn label(&self, ja: bool) -> &'static str {
         if ja {
             match self {
+                Self::Auto => "自動判定",
                 Self::DesktopAtx => "デスクトップ (ATX)",
                 Self::Laptop => "ノート PC",
                 Self::MacMini => "Mac mini",
@@ -66,6 +75,7 @@ impl ChassisFormFactor {
             }
         } else {
             match self {
+                Self::Auto => "AUTO",
                 Self::DesktopAtx => "DESKTOP ATX",
                 Self::Laptop => "LAPTOP",
                 Self::MacMini => "MAC MINI",
@@ -80,6 +90,7 @@ impl ChassisFormFactor {
 
     pub fn all() -> &'static [ChassisFormFactor] {
         &[
+            Self::Auto,
             Self::DesktopAtx,
             Self::Laptop,
             Self::MacMini,
@@ -94,6 +105,7 @@ impl ChassisFormFactor {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PerfVizMode {
+    #[serde(alias = "Chassis")]
     Overview,
     Cores,
     Memory,
@@ -101,7 +113,6 @@ pub enum PerfVizMode {
     Gpu,
     Io,
     ThermalsPower,
-    Chassis,
 }
 
 impl PerfVizMode {
@@ -114,7 +125,6 @@ impl PerfVizMode {
                 Self::Gpu => "04 GPU",
                 Self::Io => "05 I/O",
                 Self::ThermalsPower => "06 温度・電力",
-                Self::Chassis => "07 PC内部図",
             }
         } else {
             match self {
@@ -124,7 +134,6 @@ impl PerfVizMode {
                 Self::Gpu => "04 GPU",
                 Self::Io => "05 I/O",
                 Self::ThermalsPower => "06 THERMALS & PWR",
-                Self::Chassis => "07 PC CHASSIS",
             }
         }
     }
@@ -137,7 +146,6 @@ impl PerfVizMode {
             Self::Gpu => "GPU",
             Self::Io => "I/O",
             Self::ThermalsPower => "THERMALS & POWER",
-            Self::Chassis => "CHASSIS X-RAY",
         }
     }
 
@@ -149,7 +157,6 @@ impl PerfVizMode {
             Self::Gpu,
             Self::Io,
             Self::ThermalsPower,
-            Self::Chassis,
         ]
     }
 }

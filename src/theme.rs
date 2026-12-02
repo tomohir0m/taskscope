@@ -781,6 +781,27 @@ pub fn draw_nav_icon(painter: &egui::Painter, rect: Rect, index: usize, color: C
             painter.line_segment([Pos2::new(r.min.x, c.y), Pos2::new(c.x - rad + 1.5, c.y)], s);
             painter.line_segment([Pos2::new(c.x + rad - 1.5, c.y), Pos2::new(r.max.x, c.y)], s);
         }
+        6 => {
+            // Hardware: crisp CPU chip / chassis die icon
+            let inner = r.shrink(2.5);
+            painter.rect_stroke(inner, Rounding::same(1.5), s);
+            for offset in [-2.5_f32, 2.5] {
+                painter.line_segment([Pos2::new(inner.center().x + offset, r.min.y), Pos2::new(inner.center().x + offset, inner.min.y)], s);
+                painter.line_segment([Pos2::new(inner.center().x + offset, inner.max.y), Pos2::new(inner.center().x + offset, r.max.y)], s);
+                painter.line_segment([Pos2::new(r.min.x, inner.center().y + offset), Pos2::new(inner.min.x, inner.center().y + offset)], s);
+                painter.line_segment([Pos2::new(inner.max.x, inner.center().y + offset), Pos2::new(r.max.x, inner.center().y + offset)], s);
+            }
+        }
+        7 => {
+            // Devices & Adapters: crisp peripheral hub / connector icon
+            let cx = r.center().x;
+            painter.line_segment([Pos2::new(cx, r.min.y + 1.0), Pos2::new(cx, r.max.y - 2.0)], s);
+            painter.circle_filled(Pos2::new(cx, r.max.y - 2.0), 1.8, color);
+            painter.line_segment([Pos2::new(cx, r.center().y + 1.5), Pos2::new(r.min.x + 2.0, r.center().y - 1.5)], s);
+            painter.line_segment([Pos2::new(cx, r.center().y), Pos2::new(r.max.x - 2.0, r.center().y - 3.0)], s);
+            painter.circle_filled(Pos2::new(r.min.x + 2.0, r.center().y - 2.0), 1.4, color);
+            painter.circle_filled(Pos2::new(r.max.x - 2.0, r.center().y - 3.5), 1.4, color);
+        }
         _ => {
             let pts = vec![
                 Pos2::new(r.center().x, r.min.y + 1.0),

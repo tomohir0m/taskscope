@@ -135,8 +135,13 @@ pub fn detect_machine_profile() -> &'static MachineProfile {
 
         #[cfg(not(target_os = "macos"))]
         {
+            let is_laptop = crate::devices::detect_windows_has_battery();
             MachineProfile {
-                form_factor: ChassisFormFactor::DesktopAtx,
+                form_factor: if is_laptop {
+                    ChassisFormFactor::Laptop
+                } else {
+                    ChassisFormFactor::DesktopAtx
+                },
                 model_label: String::new(),
                 is_apple_silicon: false,
                 is_fanless: false,

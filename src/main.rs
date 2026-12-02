@@ -2,6 +2,7 @@
 
 mod app;
 mod chassis;
+mod devices;
 mod freeze;
 mod hardware;
 mod monitor;
