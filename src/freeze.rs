@@ -1013,7 +1013,8 @@ try {
                 .output()
             {
                 let text = String::from_utf8_lossy(&out.stdout);
-                for line in text.lines().skip(1).rev().take(40) {
+                let lines: Vec<&str> = text.lines().skip(1).collect();
+                for line in lines.into_iter().rev().take(40) {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
                         continue;

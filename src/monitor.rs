@@ -615,18 +615,17 @@ mod win_lock {
                 cur_cmd = c.to_string();
             } else if let Some(n) = line.strip_prefix('n') {
                 if cur_pid > 0 {
+                    let pname = if cur_cmd.is_empty() {
+                        format!("PID {}", cur_pid)
+                    } else {
+                        cur_cmd.clone()
+                    };
                     found.entry(cur_pid).or_insert_with(|| FileLockerInfo {
                         pid: cur_pid,
-                        proc_name: if cur_cmd.is_empty() {
-                            format!("PID {}", cur_pid)
-                        } else {
-                            cur_cmd.clone()
-                        },
-                        app_title: cur_cmd.clone(),
-                        app_type: "Open File".into(),
+                        app_name: pname.clone(),
+                        proc_name: pname,
                         exe_path: n.to_string(),
-                        locked_file: n.to_string(),
-                        restartable: false,
+                        service_name: String::new(),
                     });
                 }
             }
@@ -1892,11 +1891,17 @@ pub fn open_file_location(exe_path: &str) -> Result<(), String> {
     }
 }
 
-#[cfg(windows)]
 fn normalize_win_path(raw: &str) -> String {
     let s = raw.trim().trim_matches('"');
-    let s = s.strip_prefix(r"\\?\").unwrap_or(s);
-    s.replace('/', r"\")
+    #[cfg(windows)]
+    {
+        let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+        return s.replace('/', r"\");
+    }
+    #[cfg(not(windows))]
+    {
+        s.to_string()
+    }
 }
 
 #[allow(dead_code)]
