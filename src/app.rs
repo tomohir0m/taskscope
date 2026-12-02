@@ -1,3 +1,6 @@
+use crate::freeze::{
+    format_freeze_report, scan_driver_event_logs, spawn_freeze_watcher, FreezeEvent, FreezeShared,
+};
 use crate::monitor::{
     find_file_lockers, format_duration, format_rate_kbs, get_window_control_state,
     inspect_window_under_cursor, is_left_mouse_down, is_picker_cancel_down, is_window_alive,
@@ -14,6 +17,10 @@ use crate::theme::{
     action_btn, adaptive_section_frame, apply_fonts, apply_theme, catalog_row, compact_btn,
     danger_btn, draw_nav_icon, heat_tint, paint_stage_backdrop, rule, toggle_btn, typo_switch,
     with_alpha, FontPreset, Palette, ThemeKind,
+};
+use crate::updater::{
+    check_for_updates, download_and_install, open_releases_page, open_url, UpdateStatus,
+    UpdaterShared, CURRENT_VERSION,
 };
 use crate::visuals::{draw_mini_sparkline, draw_perf_plate, generate_perf_svg};
 use egui::{
@@ -91,6 +98,7 @@ impl ActiveTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiagSubTab {
+    Freeze,
     SpikeReplay,
     Lifecycle,
     Focus,
@@ -202,8 +210,11 @@ struct DisplayRow {
 pub struct TaskscopeApp {
     store: PersistedStore,
     shared: Arc<Mutex<MonitorShared>>,
+    freeze: Arc<Mutex<FreezeShared>>,
+    updater: Arc<Mutex<UpdaterShared>>,
     tab: ActiveTab,
     settings_open: bool,
+    update_modal_open: bool,
 
     // Run New Task modal (Ctrl+N)
     run_dialog_open: bool,
@@ -224,6 +235,7 @@ pub struct TaskscopeApp {
 
     // Diagnostics tab state
     diag_tab: DiagSubTab,
+    selected_freeze_id: Option<u64>,
     spike_metric: SpikeMetric,
     selected_spike_idx: Option<usize>,
     lifecycle_filter: LifecycleFilter,
@@ -274,12 +286,24 @@ impl TaskscopeApp {
             store.settings.cpu_alert_pct,
             store.settings.ram_alert_pct,
         );
+        let freeze = spawn_freeze_watcher(
+            shared.clone(),
+            cc.egui_ctx.clone(),
+            store.settings.freeze_threshold_ms,
+        );
+        let updater = UpdaterShared::new();
+        if store.settings.auto_check_updates {
+            check_for_updates(updater.clone(), cc.egui_ctx.clone(), true);
+        }
 
         Self {
             store,
             shared,
+            freeze,
+            updater,
             tab: ActiveTab::Processes,
             settings_open: false,
+            update_modal_open: false,
             run_dialog_open: false,
             run_cmd_input: String::new(),
             focus_run_input: false,
@@ -295,7 +319,8 @@ impl TaskscopeApp {
                 just_captured: false,
             })),
             modified_windows: HashMap::new(),
-            diag_tab: DiagSubTab::SpikeReplay,
+            diag_tab: DiagSubTab::Freeze,
+            selected_freeze_id: None,
             spike_metric: SpikeMetric::Cpu,
             selected_spike_idx: None,
             lifecycle_filter: LifecycleFilter::All,
@@ -1063,9 +1088,17 @@ impl eframe::App for TaskscopeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         Self::handle_borderless_resize(ctx);
 
+        if self.updater.lock().map(|u| u.should_exit).unwrap_or(false) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+
         let typing_in_text = ctx.wants_keyboard_input();
-        let any_modal =
-            self.settings_open || self.run_dialog_open || self.lock_finder_open || self.picker_open;
+        let any_modal = self.settings_open
+            || self.update_modal_open
+            || self.run_dialog_open
+            || self.lock_finder_open
+            || self.picker_open;
 
         // Drag & Drop any file or folder onto Taskscope -> instant File Lock Finder scan!
         let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
@@ -1148,6 +1181,7 @@ impl eframe::App for TaskscopeApp {
         }
         if any_modal && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.settings_open = false;
+            self.update_modal_open = false;
             self.run_dialog_open = false;
             self.lock_finder_open = false;
             self.cancel_window_picker();
@@ -1373,6 +1407,9 @@ impl eframe::App for TaskscopeApp {
         if self.settings_open {
             self.render_settings_modal(ctx, &p);
         }
+        if self.update_modal_open {
+            self.render_update_modal(ctx, &p);
+        }
         if self.run_dialog_open {
             self.render_run_task_modal(ctx, &p);
         }
@@ -1513,6 +1550,40 @@ impl TaskscopeApp {
                 if !p.is_fluent {
                     if typo_switch(ui, if ja { "設定" } else { "SETTINGS" }, self.settings_open, p) {
                         self.settings_open = !self.settings_open;
+                    }
+                    ui.add_space(4.0);
+                }
+
+                // Subtle Update Pill when a newer GitHub Release is available or downloading
+                let upd_pill = self.updater.lock().ok().and_then(|u| match &u.status {
+                    UpdateStatus::Available(info) => Some((format!("↑ {}", info.tag_name), true)),
+                    UpdateStatus::Downloading { downloaded, total, .. } => {
+                        let pct = if *total > 0 {
+                            (*downloaded as f64 / *total as f64 * 100.0).min(100.0) as u32
+                        } else {
+                            0
+                        };
+                        Some((
+                            if ja {
+                                format!("更新中 {}%", pct)
+                            } else {
+                                format!("UPD {}%", pct)
+                            },
+                            true,
+                        ))
+                    }
+                    UpdateStatus::Applying { .. } => Some((
+                        if ja { "再起動中...".into() } else { "RESTARTING...".into() },
+                        true,
+                    )),
+                    _ => None,
+                });
+                if let Some((label, active)) = upd_pill {
+                    if typo_switch(ui, &label, active, p) {
+                        self.update_modal_open = true;
+                        self.settings_open = false;
+                        self.run_dialog_open = false;
+                        self.lock_finder_open = false;
                     }
                     ui.add_space(4.0);
                 }
@@ -1690,6 +1761,13 @@ impl TaskscopeApp {
             ui.label(RichText::new(left).monospace().size(9.5).color(p.ink_dim));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("v{}", CURRENT_VERSION))
+                        .monospace()
+                        .size(9.5)
+                        .color(p.ink_dim),
+                );
+                ui.add_space(10.0);
                 if let Some(t) = &self.hover_telemetry {
                     ui.label(RichText::new(t).monospace().size(9.5).color(p.ink));
                 } else {
@@ -3369,14 +3447,15 @@ impl TaskscopeApp {
     }
 
     // -----------------------------------------------------------------------
-    // TAB 5: DIAGNOSTICS (Spike Replay, Lifecycle, Focus, Clipboard, Wake Locks)
+    // TAB 5: DIAGNOSTICS (Micro-Freeze, Spike Replay, Lifecycle, Focus, Clipboard, Wake Locks)
     // -----------------------------------------------------------------------
     fn render_diagnostics_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
         let ja = self.ja();
 
-        // Top Segmented Switcher for the 5 diagnostic engines
+        // Top Segmented Switcher for the 6 diagnostic engines
         ui.horizontal(|ui| {
             for (lja, len, dt) in [
+                ("一瞬フリーズ", "FREEZE", DiagSubTab::Freeze),
                 ("負荷リプレイ", "SPIKE REPLAY", DiagSubTab::SpikeReplay),
                 ("起動・終了ログ", "LIFECYCLE", DiagSubTab::Lifecycle),
                 ("フォーカス履歴", "FOCUS", DiagSubTab::Focus),
@@ -3395,11 +3474,657 @@ impl TaskscopeApp {
         ui.add_space(10.0);
 
         match self.diag_tab {
+            DiagSubTab::Freeze => self.render_diag_freeze(ui, ctx, p),
             DiagSubTab::SpikeReplay => self.render_diag_spike_replay(ui, p),
             DiagSubTab::Lifecycle => self.render_diag_lifecycle(ui, p),
             DiagSubTab::Focus => self.render_diag_focus(ui, p),
             DiagSubTab::Clipboard => self.render_diag_clipboard(ui, p),
             DiagSubTab::WakeLocks => self.render_diag_wake_locks(ui, ctx, p),
+        }
+    }
+
+    fn render_diag_freeze(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
+        let ja = self.ja();
+
+        let (
+            enabled,
+            threshold_ms,
+            current_jitter,
+            max_stall_ms,
+            fg_resp_ms,
+            fg_hung_now,
+            fg_name_now,
+            jitter_hist,
+            events,
+            driver_logs,
+            driver_scanning,
+            driver_checked_at,
+        ) = self
+            .freeze
+            .lock()
+            .map(|st| {
+                (
+                    st.enabled,
+                    st.threshold_ms,
+                    st.current_jitter_ms,
+                    st.max_stall_ms,
+                    st.fg_response_ms,
+                    st.fg_hung_now,
+                    st.fg_name_now.clone(),
+                    st.jitter_history.iter().copied().collect::<Vec<f32>>(),
+                    st.events.iter().cloned().collect::<Vec<FreezeEvent>>(),
+                    st.driver_logs.clone(),
+                    st.driver_log_scanning,
+                    st.driver_log_checked_at,
+                )
+            })
+            .unwrap_or_default();
+
+        // 1. Header + Instant Action Bar
+        ui.horizontal(|ui| {
+            section_heading(
+                ui,
+                "MICRO-FREEZE PROBE",
+                if ja {
+                    "一瞬フリーズ（プチフリ）のリアルタイム検出・原因特定"
+                } else {
+                    "Real-time micro-freeze / hitch detection & root-cause forensics"
+                },
+                p,
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_btn(ui, if ja { "クリア" } else { "CLEAR" }, false, p) {
+                    if let Ok(mut st) = self.freeze.lock() {
+                        st.events.clear();
+                        st.max_stall_ms = 0;
+                    }
+                    self.selected_freeze_id = None;
+                }
+                if action_btn(ui, if ja { "レポートコピー" } else { "COPY REPORT" }, false, p) {
+                    if let Ok(st) = self.freeze.lock() {
+                        let rep = format_freeze_report(&st, ja);
+                        ctx.copy_text(rep);
+                    }
+                    self.notify(if ja {
+                        "フリーズ診断レポートをコピーしました"
+                    } else {
+                        "COPIED FREEZE REPORT"
+                    });
+                }
+                if action_btn(
+                    ui,
+                    if driver_scanning {
+                        if ja { "ログ解析中..." } else { "SCANNING..." }
+                    } else if ja {
+                        "ドライバ/イベントログ診断"
+                    } else {
+                        "SCAN EVENT LOG"
+                    },
+                    driver_scanning,
+                    p,
+                ) && !driver_scanning
+                {
+                    scan_driver_event_logs(self.freeze.clone(), ctx.clone());
+                }
+                if action_btn(
+                    ui,
+                    if ja { "今フリーズした！記録" } else { "MARK FREEZE NOW" },
+                    true,
+                    p,
+                ) {
+                    if let Ok(mut st) = self.freeze.lock() {
+                        st.manual_trigger = true;
+                    }
+                    self.selected_freeze_id = None;
+                    self.notify(if ja {
+                        "現在の瞬間スナップショットを記録しました"
+                    } else {
+                        "CAPTURED MANUAL FREEZE SNAPSHOT"
+                    });
+                }
+                if toggle_btn(
+                    ui,
+                    if enabled {
+                        if ja { "監視 ON" } else { "WATCH ON" }
+                    } else if ja {
+                        "監視 OFF"
+                    } else {
+                        "WATCH OFF"
+                    },
+                    enabled,
+                    p,
+                ) {
+                    if let Ok(mut st) = self.freeze.lock() {
+                        st.enabled = !st.enabled;
+                    }
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        // 2. Live Scheduler Jitter Oscilloscope + Sensitivity Strip
+        adaptive_section_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let jitter_col = if current_jitter >= threshold_ms as f32 {
+                    p.danger
+                } else if current_jitter >= threshold_ms as f32 * 0.6 {
+                    p.warn
+                } else {
+                    p.accent
+                };
+                ui.label(
+                    RichText::new(if ja { "遅延ジッター" } else { "JITTER" })
+                        .size(10.5)
+                        .color(p.ink_dim),
+                );
+                ui.label(
+                    RichText::new(format!("{:.0} ms", current_jitter))
+                        .monospace()
+                        .size(13.0)
+                        .strong()
+                        .color(jitter_col),
+                );
+                ui.add_space(14.0);
+
+                ui.label(
+                    RichText::new(if ja { "最大停止" } else { "MAX STALL" })
+                        .size(10.5)
+                        .color(p.ink_dim),
+                );
+                ui.label(
+                    RichText::new(format!("{} ms", max_stall_ms))
+                        .monospace()
+                        .size(13.0)
+                        .strong()
+                        .color(if max_stall_ms >= threshold_ms { p.danger } else { p.ink }),
+                );
+                ui.add_space(14.0);
+
+                ui.label(
+                    RichText::new(if ja { "検出回数" } else { "EVENTS" })
+                        .size(10.5)
+                        .color(p.ink_dim),
+                );
+                ui.label(
+                    RichText::new(format!("{}", events.len()))
+                        .monospace()
+                        .size(13.0)
+                        .strong()
+                        .color(p.ink),
+                );
+                ui.add_space(14.0);
+
+                ui.label(
+                    RichText::new(if ja { "UI応答" } else { "FG UI" })
+                        .size(10.5)
+                        .color(p.ink_dim),
+                );
+                let fg_txt = if fg_hung_now {
+                    format!("{} (HUNG)", fg_name_now)
+                } else {
+                    format!("{} ms", fg_resp_ms)
+                };
+                ui.label(
+                    RichText::new(fg_txt)
+                        .monospace()
+                        .size(12.0)
+                        .color(if fg_hung_now { p.danger } else { p.ink_mid }),
+                );
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for &(ms, lja, len) in &[
+                        (300u64, "300ms 重度", "300ms"),
+                        (150u64, "150ms 中", "150ms"),
+                        (80u64, "80ms 標準", "80ms"),
+                        (50u64, "50ms 高感度", "50ms"),
+                    ] {
+                        if toggle_btn(ui, if ja { lja } else { len }, threshold_ms == ms, p) {
+                            if let Ok(mut st) = self.freeze.lock() {
+                                st.threshold_ms = ms;
+                            }
+                            self.store.settings.freeze_threshold_ms = ms;
+                            self.store.save();
+                        }
+                    }
+                    ui.label(
+                        RichText::new(if ja { "検出しきい値:" } else { "THRESHOLD:" })
+                            .size(10.5)
+                            .color(p.ink_dim),
+                    );
+                });
+            });
+
+            ui.add_space(6.0);
+            let chart_w = ui.available_width();
+            let chart_h = 54.0_f32;
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(chart_w, chart_h), Sense::hover());
+            let pt = ui.painter();
+            pt.rect(
+                rect.shrink(0.5),
+                Rounding::same(p.radius),
+                p.well,
+                Stroke::new(1.0_f32, p.hairline),
+            );
+            let max_y = (threshold_ms as f32 * 2.0).max(
+                jitter_hist.iter().copied().fold(0.0_f32, f32::max) * 1.15,
+            );
+            let thr_y = rect.max.y - ((threshold_ms as f32 / max_y).clamp(0.05, 0.92)) * (rect.height() - 8.0) - 4.0;
+            pt.line_segment(
+                [Pos2::new(rect.min.x + 2.0, thr_y), Pos2::new(rect.max.x - 2.0, thr_y)],
+                Stroke::new(1.0_f32, with_alpha(p.warn, 160)),
+            );
+            pt.text(
+                Pos2::new(rect.max.x - 6.0, thr_y - 2.0),
+                Align2::RIGHT_BOTTOM,
+                format!("{}ms", threshold_ms),
+                FontId::monospace(9.0),
+                p.warn,
+            );
+            if !jitter_hist.is_empty() {
+                let inner_l = rect.min.x + 4.0;
+                let inner_w = (rect.width() - 8.0).max(10.0);
+                let step = inner_w / jitter_hist.len().max(1) as f32;
+                let bw = (step - 1.0).max(1.5);
+                for (i, &v) in jitter_hist.iter().enumerate() {
+                    let h = ((v / max_y).clamp(0.03, 1.0)) * (rect.height() - 8.0);
+                    let x = inner_l + i as f32 * step;
+                    let col = if v >= threshold_ms as f32 {
+                        p.danger
+                    } else if v >= threshold_ms as f32 * 0.6 {
+                        p.warn
+                    } else {
+                        with_alpha(p.accent, 175)
+                    };
+                    pt.rect_filled(
+                        Rect::from_min_max(
+                            Pos2::new(x, rect.max.y - 3.0 - h),
+                            Pos2::new((x + bw).min(rect.max.x - 3.0), rect.max.y - 3.0),
+                        ),
+                        Rounding::ZERO,
+                        col,
+                    );
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // 3. Split Forensic View (Left: Captured Events / Right: Root-Cause Details)
+        let mut jump_to_pid: Option<u32> = None;
+        let driver_panel_h = if !driver_logs.is_empty() || driver_checked_at.is_some() {
+            138.0
+        } else {
+            0.0
+        };
+        let split_h = (ui.available_height() - driver_panel_h - 10.0).max(200.0);
+
+        let selected_ev = self
+            .selected_freeze_id
+            .and_then(|id| events.iter().find(|e| e.id == id))
+            .or_else(|| events.first());
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), split_h),
+            Layout::left_to_right(Align::Min),
+            |ui| {
+                let total_w = ui.available_width();
+                let left_w = (total_w * 0.42).clamp(280.0, 460.0);
+                let right_w = (total_w - left_w - 10.0).max(260.0);
+
+                // Left: Freeze Event Timeline
+                ui.vertical(|ui| {
+                    ui.set_width(left_w);
+                    ui.set_height(split_h);
+                    adaptive_section_frame(p).show(ui, |ui| {
+                        ui.set_width(left_w - 28.0);
+                        ui.set_height((split_h - 24.0).max(160.0));
+                        section_heading(
+                            ui,
+                            "DETECTED FREEZES",
+                            if ja { "検出されたフリーズ履歴" } else { "Captured Freeze Events" },
+                            p,
+                        );
+                        ui.add_space(6.0);
+                        if events.is_empty() {
+                            ui.add_space(16.0);
+                            ui.label(
+                                RichText::new(if ja {
+                                    "現在フリーズは検出されていません。\n\n• 16ms 間隔で OS 遅延・UI 応答停止をバックグラウンド監視中です\n• 画面が一瞬固まったら自動で原因プロセス・I/O・メモリを記録します\n• 検出されない映像カクつきは右上の「今フリーズした！記録」を押してください"
+                                } else {
+                                    "No freezes detected yet.\n\n• Monitoring OS scheduler & foreground UI every 16ms\n• Automatically captures culprit processes, disk bursts & RAM pressure\n• Click 'MARK FREEZE NOW' right after any subtle hitch"
+                                })
+                                .size(11.5)
+                                .color(p.ink_dim),
+                            );
+                        } else {
+                            let cur_id = selected_ev.map(|e| e.id);
+                            ScrollArea::vertical()
+                                .id_salt("freeze_events_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for ev in &events {
+                                        let is_sel = cur_id == Some(ev.id);
+                                        let row_w = ui.available_width();
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(row_w, 46.0),
+                                            Sense::click(),
+                                        );
+                                        if resp.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if resp.clicked() {
+                                            self.selected_freeze_id = Some(ev.id);
+                                        }
+                                        let pt = ui.painter();
+                                        let bg = if is_sel {
+                                            p.selected_row
+                                        } else if resp.hovered() {
+                                            p.hover
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        if bg != Color32::TRANSPARENT {
+                                            pt.rect_filled(rect, Rounding::same(p.radius), bg);
+                                        }
+                                        let dur_col = if ev.duration_ms >= 250 || ev.cause.is_severe() {
+                                            p.danger
+                                        } else if ev.duration_ms >= threshold_ms {
+                                            p.warn
+                                        } else {
+                                            p.accent
+                                        };
+                                        pt.text(
+                                            Pos2::new(rect.min.x + 8.0, rect.min.y + 14.0),
+                                            Align2::LEFT_CENTER,
+                                            ev.timestamp.format("%H:%M:%S").to_string(),
+                                            FontId::monospace(10.0),
+                                            p.ink_dim,
+                                        );
+                                        pt.text(
+                                            Pos2::new(rect.min.x + 76.0, rect.min.y + 14.0),
+                                            Align2::LEFT_CENTER,
+                                            format!("{} ms", ev.duration_ms),
+                                            FontId::monospace(11.0),
+                                            dur_col,
+                                        );
+                                        pt.text(
+                                            Pos2::new(rect.max.x - 8.0, rect.min.y + 14.0),
+                                            Align2::RIGHT_CENTER,
+                                            ev.cause.label(ja),
+                                            FontId::proportional(10.5),
+                                            dur_col,
+                                        );
+                                        let sub_txt = ev
+                                            .suspects
+                                            .first()
+                                            .map(|s| format!("{} (PID {}) · FG: {}", s.name, s.pid, ev.fg_name))
+                                            .unwrap_or_else(|| format!("FG: {}", ev.fg_name));
+                                        pt.with_clip_rect(rect.shrink2(Vec2::new(8.0, 2.0))).text(
+                                            Pos2::new(rect.min.x + 8.0, rect.min.y + 33.0),
+                                            Align2::LEFT_CENTER,
+                                            sub_txt,
+                                            FontId::proportional(10.5),
+                                            p.ink_mid,
+                                        );
+                                        pt.line_segment(
+                                            [rect.left_bottom(), rect.right_bottom()],
+                                            Stroke::new(0.8_f32, with_alpha(p.hairline, 110)),
+                                        );
+                                    }
+                                });
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                // Right: Selected Freeze Forensic Detail
+                ui.vertical(|ui| {
+                    ui.set_width(right_w);
+                    ui.set_height(split_h);
+                    adaptive_section_frame(p).show(ui, |ui| {
+                        ui.set_width(right_w - 28.0);
+                        ui.set_height((split_h - 24.0).max(160.0));
+                        let Some(ev) = selected_ev else {
+                            section_heading(
+                                ui,
+                                "FORENSIC INSPECTOR",
+                                if ja { "原因の詳細分析" } else { "Forensic Details" },
+                                p,
+                            );
+                            ui.add_space(14.0);
+                            ui.label(
+                                RichText::new(if ja {
+                                    "フリーズが記録されると、その瞬間の CPU・カーネル負荷・ディスク I/O・ページフォルト・犯人候補プロセスと対処ヒントが表示されます。"
+                                } else {
+                                    "Select a captured freeze event to inspect CPU, kernel/DPC share, disk I/O bursts, page faults, and actionable remediation tips."
+                                })
+                                .size(11.5)
+                                .color(p.ink_dim),
+                            );
+                            return;
+                        };
+
+                        ScrollArea::vertical()
+                            .id_salt("freeze_detail_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let badge_col = if ev.cause.is_severe() { p.danger } else { p.warn };
+                                    ui.label(
+                                        RichText::new(format!("{}  ·  {} ms", ev.cause.label(ja), ev.duration_ms))
+                                            .size(14.0)
+                                            .strong()
+                                            .color(badge_col),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(ev.timestamp.format("%Y-%m-%d %H:%M:%S").to_string())
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(p.ink_dim),
+                                        );
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(if ja { &ev.summary_ja } else { &ev.summary_en })
+                                        .size(12.0)
+                                        .color(p.ink),
+                                );
+                                ui.add_space(6.0);
+
+                                // Actionable Tip Box
+                                egui::Frame::none()
+                                    .fill(p.well)
+                                    .stroke(Stroke::new(1.0_f32, p.hairline))
+                                    .rounding(Rounding::same(p.radius))
+                                    .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(if ja { "対処ヒント" } else { "REMEDIATION TIP" })
+                                                .size(10.0)
+                                                .strong()
+                                                .color(p.accent),
+                                        );
+                                        ui.label(
+                                            RichText::new(if ja { &ev.tip_ja } else { &ev.tip_en })
+                                                .size(11.0)
+                                                .color(p.ink_mid),
+                                        );
+                                    });
+
+                                ui.add_space(8.0);
+                                // System Telemetry Row at Freeze Instant
+                                ui.horizontal_wrapped(|ui| {
+                                    for (k, v, hot) in [
+                                        ("CPU", format!("{:.0}%", ev.sys_cpu_pct), ev.sys_cpu_pct >= 80.0),
+                                        (
+                                            if ja { "カーネル/DPC" } else { "KERNEL" },
+                                            format!("{:.0}%", ev.sys_kernel_pct),
+                                            ev.sys_kernel_pct >= 30.0,
+                                        ),
+                                        (
+                                            "RAM",
+                                            format!("{:.0}% ({} MB free)", ev.ram_pct, ev.avail_ram_mb),
+                                            ev.ram_pct >= 88.0,
+                                        ),
+                                        (
+                                            if ja { "操作中" } else { "FG APP" },
+                                            format!("{} ({}ms)", ev.fg_name, ev.fg_response_ms),
+                                            ev.fg_hung,
+                                        ),
+                                    ] {
+                                        ui.label(RichText::new(format!("{}:", k)).size(10.5).color(p.ink_dim));
+                                        ui.label(
+                                            RichText::new(v)
+                                                .monospace()
+                                                .size(10.5)
+                                                .strong()
+                                                .color(if hot { p.danger } else { p.ink }),
+                                        );
+                                        ui.add_space(10.0);
+                                    }
+                                });
+
+                                ui.add_space(8.0);
+                                section_heading(
+                                    ui,
+                                    "TOP SUSPECTS IN FREEZE WINDOW",
+                                    if ja { "フリーズ瞬間の負荷上位プロセス" } else { "Top Suspect Processes" },
+                                    p,
+                                );
+                                ui.add_space(4.0);
+                                if ev.suspects.is_empty() {
+                                    ui.label(
+                                        RichText::new(if ja {
+                                            "ユーザープロセスに目立った負荷なし（カーネルドライバ / GPU / ストレージ割り込みの可能性大）"
+                                        } else {
+                                            "No high user-mode process delta (points to kernel driver, GPU TDR, or hardware interrupt)"
+                                        })
+                                        .size(11.0)
+                                        .color(p.ink_dim),
+                                    );
+                                } else {
+                                    for s in &ev.suspects {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("{} (PID {})", s.name, s.pid))
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(p.ink),
+                                            );
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if compact_btn(ui, if ja { "開く" } else { "INSPECT" }, p) {
+                                                    jump_to_pid = Some(s.pid);
+                                                }
+                                                let disk_str = if s.disk_kb >= 1024.0 {
+                                                    format!("{:.1} MB", s.disk_kb / 1024.0)
+                                                } else {
+                                                    format!("{:.0} KB", s.disk_kb)
+                                                };
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "CPU {:.0}ms (K {:.0}ms) · I/O {} · PF {}",
+                                                        s.cpu_ms, s.kernel_ms, disk_str, s.page_faults
+                                                    ))
+                                                    .monospace()
+                                                    .size(10.0)
+                                                    .color(p.ink_mid),
+                                                );
+                                            });
+                                        });
+                                        ui.add_space(2.0);
+                                    }
+                                }
+
+                                if !ev.nearby_spawns.is_empty() {
+                                    ui.add_space(8.0);
+                                    section_heading(
+                                        ui,
+                                        "NEARBY SPAWNS (±2.5s)",
+                                        if ja { "直前・直後に起動したプロセス (±2.5秒)" } else { "Nearby Spawned Processes (±2.5s)" },
+                                        p,
+                                    );
+                                    for sp in &ev.nearby_spawns {
+                                        ui.label(RichText::new(format!("• {}", sp)).monospace().size(10.5).color(p.warn));
+                                    }
+                                }
+                            });
+                    });
+                });
+            },
+        );
+
+        // 4. Optional Bottom Panel: Windows Event Log Driver / Hardware Findings
+        if !driver_logs.is_empty() || driver_checked_at.is_some() {
+            ui.add_space(8.0);
+            adaptive_section_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    section_heading(
+                        ui,
+                        "WINDOWS SYSTEM EVENT LOG (24H)",
+                        if ja {
+                            "ドライバ・ハードウェア関連イベントログ (過去24時間: GPU TDR / NVMe遅延 / CPU制限)"
+                        } else {
+                            "Driver & Hardware Event Log (Last 24h: GPU TDR / NVMe / CPU Throttle)"
+                        },
+                        p,
+                    );
+                    if let Some(ts) = driver_checked_at {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{} · {} 件", ts.format("%H:%M:%S"), driver_logs.len()))
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(p.ink_dim),
+                            );
+                        });
+                    }
+                });
+                ui.add_space(4.0);
+                if driver_logs.is_empty() {
+                    ui.label(
+                        RichText::new(if ja {
+                            "過去24時間に GPU ドライバ再起動 (ID 4101)・NVMe/SSD 遅延 (ID 129/153)・CPU 電力制限 (ID 37)・メモリ枯渇 (ID 2004) は検出されませんでした。"
+                        } else {
+                            "No GPU TDR (4101), NVMe/Disk stalls (129/153), CPU throttle (37), or RAM exhaustion (2004) found in the last 24h."
+                        })
+                        .size(11.0)
+                        .color(p.ink_mid),
+                    );
+                } else {
+                    ScrollArea::vertical()
+                        .id_salt("freeze_driver_logs_scroll")
+                        .max_height(88.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for log in &driver_logs {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&log.timestamp).monospace().size(10.0).color(p.ink_dim));
+                                    ui.label(
+                                        RichText::new(format!("ID {} [{}]", log.event_id, if ja { &log.category_ja } else { &log.category_en }))
+                                            .monospace()
+                                            .size(10.5)
+                                            .strong()
+                                            .color(p.danger),
+                                    );
+                                    ui.label(RichText::new(&log.provider).monospace().size(10.0).color(p.warn));
+                                    ui.label(RichText::new(&log.message).size(10.5).color(p.ink_mid));
+                                });
+                            }
+                        });
+                }
+            });
+        }
+
+        if let Some(pid) = jump_to_pid {
+            self.selected_pid = Some(pid);
+            self.tab = ActiveTab::Processes;
         }
     }
 
@@ -5365,6 +6090,135 @@ impl TaskscopeApp {
                             }
                         });
 
+                        ui.add_space(10.0);
+                        rule(ui, p);
+                        ui.add_space(12.0);
+
+                        section_heading(
+                            ui,
+                            "04 / UPDATE",
+                            if ja { "アップデート (GitHub Release)" } else { "Updates (GitHub Release)" },
+                            p,
+                        );
+                        ui.add_space(8.0);
+
+                        let upd_status = self
+                            .updater
+                            .lock()
+                            .map(|u| u.status.clone())
+                            .unwrap_or(UpdateStatus::Idle);
+
+                        setting_row(ui, if ja { "バージョン" } else { "VERSION" }, p, |ui| {
+                            ui.label(
+                                RichText::new(format!("v{}", CURRENT_VERSION))
+                                    .monospace()
+                                    .size(11.5)
+                                    .strong()
+                                    .color(p.ink),
+                            );
+                            ui.add_space(8.0);
+                            match &upd_status {
+                                UpdateStatus::Idle => {}
+                                UpdateStatus::Checking => {
+                                    ui.label(
+                                        RichText::new(if ja { "確認中..." } else { "Checking..." })
+                                            .size(11.0)
+                                            .color(p.ink_dim),
+                                    );
+                                }
+                                UpdateStatus::UpToDate { checked_at } => {
+                                    ui.label(
+                                        RichText::new(if ja {
+                                            format!("最新です ({})", checked_at.format("%H:%M"))
+                                        } else {
+                                            format!("Up to date ({})", checked_at.format("%H:%M"))
+                                        })
+                                        .size(11.0)
+                                        .color(p.ink_mid),
+                                    );
+                                }
+                                UpdateStatus::Available(info) => {
+                                    ui.label(
+                                        RichText::new(if ja {
+                                            format!("{} が利用可能！", info.tag_name)
+                                        } else {
+                                            format!("{} available!", info.tag_name)
+                                        })
+                                        .size(11.5)
+                                        .strong()
+                                        .color(p.accent),
+                                    );
+                                }
+                                UpdateStatus::Downloading { downloaded, total, .. } => {
+                                    let pct = if *total > 0 {
+                                        (*downloaded as f64 / *total as f64 * 100.0).min(100.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    ui.label(
+                                        RichText::new(if ja {
+                                            format!("ダウンロード中... {:.0}%", pct)
+                                        } else {
+                                            format!("Downloading... {:.0}%", pct)
+                                        })
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(p.accent),
+                                    );
+                                }
+                                UpdateStatus::Applying { version } => {
+                                    ui.label(
+                                        RichText::new(if ja {
+                                            format!("v{} を適用して再起動中...", version)
+                                        } else {
+                                            format!("Applying v{} and restarting...", version)
+                                        })
+                                        .size(11.0)
+                                        .color(p.accent),
+                                    );
+                                }
+                                UpdateStatus::Error(err) => {
+                                    ui.label(RichText::new(err).size(10.5).color(p.danger));
+                                }
+                            }
+                        });
+
+                        setting_row(ui, if ja { "自動確認" } else { "AUTO CHECK" }, p, |ui| {
+                            if toggle_btn(
+                                ui,
+                                if ja { "起動時に更新を確認" } else { "Check on startup" },
+                                self.store.settings.auto_check_updates,
+                                p,
+                            ) {
+                                self.store.settings.auto_check_updates =
+                                    !self.store.settings.auto_check_updates;
+                                self.store.save();
+                            }
+                            if action_btn(
+                                ui,
+                                if ja { "今すぐ確認" } else { "CHECK NOW" },
+                                false,
+                                p,
+                            ) {
+                                check_for_updates(self.updater.clone(), ctx.clone(), false);
+                            }
+                            if let UpdateStatus::Available(info) = upd_status.clone() {
+                                if action_btn(
+                                    ui,
+                                    if ja { "更新して再起動" } else { "UPDATE & RESTART" },
+                                    true,
+                                    p,
+                                ) {
+                                    self.settings_open = false;
+                                    self.update_modal_open = true;
+                                    download_and_install(self.updater.clone(), info, ctx.clone());
+                                }
+                            }
+                            if action_btn(ui, "GitHub", false, p) {
+                                open_releases_page();
+                            }
+                        });
+
                         ui.add_space(14.0);
                         rule(ui, p);
                         ui.add_space(12.0);
@@ -5379,6 +6233,221 @@ impl TaskscopeApp {
                                 }
                             });
                         });
+                    });
+            });
+    }
+
+    fn render_update_modal(&mut self, ctx: &egui::Context, p: &Palette) {
+        let ja = self.ja();
+        let screen = ctx.screen_rect();
+        let status = self
+            .updater
+            .lock()
+            .map(|u| u.status.clone())
+            .unwrap_or(UpdateStatus::Idle);
+
+        egui::Area::new(egui::Id::new("update_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, Rounding::ZERO, with_alpha(p.canvas, 185));
+                if resp.clicked()
+                    && !matches!(status, UpdateStatus::Downloading { .. } | UpdateStatus::Applying { .. })
+                {
+                    self.update_modal_open = false;
+                }
+            });
+
+        let modal_w = 540.0_f32.min(screen.width() - 48.0);
+        egui::Area::new(egui::Id::new("update_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0_f32, p.rule_strong))
+                    .rounding(Rounding::same(p.card_radius))
+                    .inner_margin(egui::Margin::same(24.0))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w);
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(if ja { "アップデート" } else { "Software Update" })
+                                    .size(18.0)
+                                    .strong()
+                                    .color(p.ink),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if !matches!(status, UpdateStatus::Downloading { .. } | UpdateStatus::Applying { .. })
+                                    && window_ctrl_btn(ui, "×", true, p)
+                                {
+                                    self.update_modal_open = false;
+                                }
+                            });
+                        });
+
+                        ui.add_space(10.0);
+                        rule(ui, p);
+                        ui.add_space(12.0);
+
+                        match status {
+                            UpdateStatus::Available(info) => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("v{}  →  {}", CURRENT_VERSION, info.tag_name))
+                                            .monospace()
+                                            .size(14.0)
+                                            .strong()
+                                            .color(p.accent),
+                                    );
+                                    if info.asset_size > 0 {
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} · {:.1} MB",
+                                                    info.asset_name,
+                                                    info.asset_size as f64 / (1024.0 * 1024.0)
+                                                ))
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(p.ink_dim),
+                                            );
+                                        });
+                                    }
+                                });
+                                ui.add_space(8.0);
+
+                                if !info.body.trim().is_empty() {
+                                    egui::Frame::none()
+                                        .fill(p.well)
+                                        .stroke(Stroke::new(1.0_f32, p.hairline))
+                                        .rounding(Rounding::same(p.radius))
+                                        .inner_margin(egui::Margin::same(12.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ScrollArea::vertical()
+                                                .id_salt("update_notes_scroll")
+                                                .max_height(210.0)
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(&info.body)
+                                                            .size(11.5)
+                                                            .color(p.ink_mid),
+                                                    );
+                                                });
+                                        });
+                                    ui.add_space(12.0);
+                                }
+
+                                ui.horizontal(|ui| {
+                                    if action_btn(ui, if ja { "GitHub で見る" } else { "OPEN GITHUB" }, false, p) {
+                                        open_url(&info.html_url);
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if action_btn(
+                                            ui,
+                                            if ja { "今すぐ更新して再起動" } else { "UPDATE & RESTART" },
+                                            true,
+                                            p,
+                                        ) {
+                                            download_and_install(self.updater.clone(), info.clone(), ctx.clone());
+                                        }
+                                        if action_btn(ui, if ja { "あとで" } else { "LATER" }, false, p) {
+                                            self.update_modal_open = false;
+                                        }
+                                    });
+                                });
+                            }
+                            UpdateStatus::Downloading { info, downloaded, total } => {
+                                let ratio = if total > 0 {
+                                    (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                ui.label(
+                                    RichText::new(if ja {
+                                        format!("{} をダウンロードしています...", info.tag_name)
+                                    } else {
+                                        format!("Downloading {}...", info.tag_name)
+                                    })
+                                    .size(13.0)
+                                    .color(p.ink),
+                                );
+                                ui.add_space(8.0);
+                                let (bar_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 10.0),
+                                    Sense::hover(),
+                                );
+                                let pt = ui.painter();
+                                pt.rect_filled(bar_rect, Rounding::same(p.radius), p.well);
+                                pt.rect_filled(
+                                    Rect::from_min_size(
+                                        bar_rect.min,
+                                        Vec2::new(bar_rect.width() * ratio, bar_rect.height()),
+                                    ),
+                                    Rounding::same(p.radius),
+                                    p.accent,
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{:.1} MB / {:.1} MB ({:.0}%)",
+                                        downloaded as f64 / (1024.0 * 1024.0),
+                                        total as f64 / (1024.0 * 1024.0),
+                                        ratio * 100.0
+                                    ))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(p.ink_mid),
+                                );
+                            }
+                            UpdateStatus::Applying { version } => {
+                                ui.label(
+                                    RichText::new(if ja {
+                                        format!("v{} をインストールして再起動しています...", version)
+                                    } else {
+                                        format!("Installing v{} and restarting...", version)
+                                    })
+                                    .size(13.0)
+                                    .color(p.accent),
+                                );
+                            }
+                            UpdateStatus::Error(err) => {
+                                ui.label(RichText::new(err).size(12.0).color(p.danger));
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    if action_btn(ui, if ja { "GitHub から手動DL" } else { "OPEN GITHUB" }, false, p) {
+                                        open_releases_page();
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if action_btn(ui, if ja { "閉じる" } else { "CLOSE" }, true, p) {
+                                            self.update_modal_open = false;
+                                        }
+                                    });
+                                });
+                            }
+                            _ => {
+                                ui.label(
+                                    RichText::new(if ja {
+                                        format!("現在のバージョン v{} は最新です。", CURRENT_VERSION)
+                                    } else {
+                                        format!("Taskscope v{} is up to date.", CURRENT_VERSION)
+                                    })
+                                    .size(12.5)
+                                    .color(p.ink),
+                                );
+                                ui.add_space(12.0);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if action_btn(ui, if ja { "閉じる" } else { "CLOSE" }, true, p) {
+                                        self.update_modal_open = false;
+                                    }
+                                });
+                            }
+                        }
                     });
             });
     }

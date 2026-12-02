@@ -125,6 +125,14 @@ impl RefreshRate {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_freeze_threshold_ms() -> u64 {
+    80
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -138,6 +146,10 @@ pub struct AppSettings {
     pub privacy_mask: bool,
     pub cpu_alert_pct: f32,
     pub ram_alert_pct: f32,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default = "default_freeze_threshold_ms")]
+    pub freeze_threshold_ms: u64,
 }
 
 impl Default for AppSettings {
@@ -153,6 +165,8 @@ impl Default for AppSettings {
             privacy_mask: false,
             cpu_alert_pct: 85.0,
             ram_alert_pct: 88.0,
+            auto_check_updates: true,
+            freeze_threshold_ms: 80,
         }
     }
 }

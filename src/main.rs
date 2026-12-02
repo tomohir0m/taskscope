@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod freeze;
 mod monitor;
 mod store;
 mod theme;
+mod updater;
 mod visuals;
 
 use app::TaskscopeApp;
@@ -53,6 +55,7 @@ fn generate_app_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result<()> {
+    updater::cleanup_old_binary();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("TASKSCOPE")
