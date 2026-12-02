@@ -1,10 +1,11 @@
 use crate::hardware::{
-    build_thermal_power, query_external_sensors, ExternalSensorDump, PdhGpuCollector,
-    ThermalPowerMetrics,
+    build_thermal_power, detect_machine_profile, query_external_sensors, ExternalSensorDump,
+    PdhGpuCollector, ThermalPowerMetrics,
 };
 use chrono::{DateTime, Local};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -12,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use sysinfo::{Disks, Networks, Pid, ProcessesToUpdate, System};
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub const MAX_HISTORY: usize = 120;
 pub const MAX_CORE_HISTORY: usize = 40;
@@ -50,6 +52,7 @@ impl ProcessPriority {
         }
     }
 
+    #[allow(dead_code)]
     pub fn win_class(&self) -> u32 {
         match self {
             Self::Idle => 0x0000_0040,
@@ -60,6 +63,7 @@ impl ProcessPriority {
         }
     }
 
+    #[allow(dead_code)]
     pub fn from_win_class(v: u32) -> Option<Self> {
         match v {
             0x0000_0040 => Some(Self::Idle),
@@ -271,6 +275,76 @@ mod win_proc {
 
 pub fn trim_process_working_set(pid: u32) -> Result<(), String> {
     win_proc::trim_working_set(pid)
+}
+
+#[cfg(not(windows))]
+mod win_proc {
+    use super::{ProcessExtraDetails, ProcessPriority};
+    use std::process::Command;
+
+    pub fn query_image_path(pid: u32) -> Option<String> {
+        let out = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .output()
+            .ok()?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
+    pub fn query_extra_details(_pid: u32) -> ProcessExtraDetails {
+        ProcessExtraDetails::default()
+    }
+
+    pub fn set_priority(pid: u32, prio: ProcessPriority) -> Result<(), String> {
+        let nice = match prio {
+            ProcessPriority::Idle => "15",
+            ProcessPriority::BelowNormal => "5",
+            ProcessPriority::Normal => "0",
+            ProcessPriority::AboveNormal => "-5",
+            ProcessPriority::High => "-10",
+        };
+        let status = Command::new("renice")
+            .args([nice, "-p", &pid.to_string()])
+            .status()
+            .map_err(|e| format!("renice failed: {}", e))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("権限不足のため優先度を変更できませんでした".into())
+        }
+    }
+
+    pub fn set_affinity(_pid: u32, _mask: usize) -> Result<(), String> {
+        Err("macOS では OS スケジューラが自動で CPU コアを割り当てます".into())
+    }
+
+    pub fn suspend_process(pid: u32) -> Result<(), String> {
+        let status = Command::new("kill")
+            .args(["-STOP", &pid.to_string()])
+            .status()
+            .map_err(|e| format!("SIGSTOP failed: {}", e))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("権限不足のため一時停止できませんでした".into())
+        }
+    }
+
+    pub fn resume_process(pid: u32) -> Result<(), String> {
+        let status = Command::new("kill")
+            .args(["-CONT", &pid.to_string()])
+            .status()
+            .map_err(|e| format!("SIGCONT failed: {}", e))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("権限不足のため再開できませんでした".into())
+        }
+    }
+
+    pub fn trim_working_set(_pid: u32) -> Result<(), String> {
+        Err("macOS は圧縮メモリを自動管理するため Trim 不要です".into())
+    }
 }
 
 pub fn query_process_image_path(pid: u32) -> Option<String> {
@@ -515,6 +589,52 @@ pub fn find_file_lockers(target_path: &str) -> Result<Vec<FileLockerInfo>, Strin
     win_lock::find_lockers(target_path)
 }
 
+#[cfg(not(windows))]
+mod win_lock {
+    use super::FileLockerInfo;
+    use std::collections::HashMap;
+    use std::process::Command;
+
+    pub fn find_lockers(target_path: &str) -> Result<Vec<FileLockerInfo>, String> {
+        let trimmed = target_path.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return Err("ファイルまたはフォルダのパスを指定してください".into());
+        }
+        let out = Command::new("lsof")
+            .args(["-F", "pcn", "--", trimmed])
+            .output()
+            .map_err(|e| format!("lsof の実行に失敗しました: {}", e))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut found: HashMap<u32, FileLockerInfo> = HashMap::new();
+        let mut cur_pid = 0u32;
+        let mut cur_cmd = String::new();
+        for line in text.lines() {
+            if let Some(p) = line.strip_prefix('p') {
+                cur_pid = p.parse::<u32>().unwrap_or(0);
+            } else if let Some(c) = line.strip_prefix('c') {
+                cur_cmd = c.to_string();
+            } else if let Some(n) = line.strip_prefix('n') {
+                if cur_pid > 0 {
+                    found.entry(cur_pid).or_insert_with(|| FileLockerInfo {
+                        pid: cur_pid,
+                        proc_name: if cur_cmd.is_empty() {
+                            format!("PID {}", cur_pid)
+                        } else {
+                            cur_cmd.clone()
+                        },
+                        app_title: cur_cmd.clone(),
+                        app_type: "Open File".into(),
+                        exe_path: n.to_string(),
+                        locked_file: n.to_string(),
+                        restartable: false,
+                    });
+                }
+            }
+        }
+        Ok(found.into_values().collect())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Native Windows Window Picker (user32.dll)
 // ---------------------------------------------------------------------------
@@ -615,6 +735,14 @@ mod win_picker {
 
 pub fn inspect_window_under_cursor() -> Option<PickedWindowInfo> {
     win_picker::inspect_under_cursor()
+}
+
+#[cfg(not(windows))]
+mod win_picker {
+    use super::PickedWindowInfo;
+    pub fn is_left_down() -> bool { false }
+    pub fn is_cancel_down() -> bool { false }
+    pub fn inspect_under_cursor() -> Option<PickedWindowInfo> { None }
 }
 
 pub fn is_left_mouse_down() -> bool {
@@ -838,6 +966,28 @@ pub fn is_window_alive(hwnd: isize) -> bool {
     win_ctrl::is_alive(hwnd)
 }
 
+#[cfg(not(windows))]
+mod win_ctrl {
+    use super::WindowControlState;
+    pub fn is_alive(_hwnd: isize) -> bool { false }
+    pub fn query_state(_hwnd: isize) -> Option<WindowControlState> { None }
+    pub fn set_topmost(_hwnd: isize, _enabled: bool) -> Result<(), String> {
+        Err("ウィンドウ直接制御は Windows 専用機能です".into())
+    }
+    pub fn set_opacity(_hwnd: isize, _pct: u8) -> Result<(), String> {
+        Err("ウィンドウ直接制御は Windows 専用機能です".into())
+    }
+    pub fn set_click_through(_hwnd: isize, _enabled: bool) -> Result<(), String> {
+        Err("ウィンドウ直接制御は Windows 専用機能です".into())
+    }
+    pub fn set_borderless(_hwnd: isize, _borderless: bool, _orig_style: i32) -> Result<(), String> {
+        Err("ウィンドウ直接制御は Windows 専用機能です".into())
+    }
+    pub fn reset(_hwnd: isize, _orig_style: i32, _orig_ex_style: i32) -> Result<(), String> {
+        Err("ウィンドウ直接制御は Windows 専用機能です".into())
+    }
+}
+
 pub fn get_window_control_state(hwnd: isize) -> Option<WindowControlState> {
     win_ctrl::query_state(hwnd)
 }
@@ -865,6 +1015,7 @@ pub fn reset_window_control(hwnd: isize, orig_style: i32, orig_ex_style: i32) ->
 // ---------------------------------------------------------------------------
 // UAC Elevation Helper (ShellExecuteW "runas")
 // ---------------------------------------------------------------------------
+#[cfg(windows)]
 pub fn relaunch_as_admin() -> Result<(), String> {
     #[link(name = "shell32")]
     extern "system" {
@@ -902,6 +1053,32 @@ pub fn relaunch_as_admin() -> Result<(), String> {
     }
 }
 
+#[cfg(not(windows))]
+pub fn relaunch_as_admin() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let escaped = exe.display().to_string().replace('\'', "'\\''");
+        let script = format!(
+            "do shell script \"'{}' >/dev/null 2>&1 &\" with administrator privileges",
+            escaped
+        );
+        let st = Command::new("osascript")
+            .args(["-e", &script])
+            .status()
+            .map_err(|e| format!("osascript failed: {}", e))?;
+        if st.success() {
+            Ok(())
+        } else {
+            Err("管理者としての起動がキャンセルされました".into())
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("管理者権限での再起動はこの OS では未対応です".into())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Wake Locks / Sleep Blocker Diagnostics (powercfg /requests)
 // ---------------------------------------------------------------------------
@@ -921,6 +1098,7 @@ pub struct WakeLockReport {
     pub raw_note: Option<String>,
 }
 
+#[cfg(windows)]
 pub fn query_wake_locks() -> WakeLockReport {
     let checked_at = Local::now();
     let Ok(out) = Command::new("powercfg")
@@ -1231,6 +1409,118 @@ mod win_diag {
     }
 }
 
+#[cfg(not(windows))]
+pub fn query_wake_locks() -> WakeLockReport {
+    let checked_at = Local::now();
+    let mut items = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("pmset").args(["-g", "assertions"]).output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let l = line.trim();
+                if l.starts_with("pid ") && l.contains("]:") {
+                    // Format: pid 123(WindowServer): [0x...] 00:12:34 PreventUserIdleDisplaySleep named: "..."
+                    let source = l
+                        .split("]:")
+                        .next()
+                        .unwrap_or(l)
+                        .trim()
+                        .to_string();
+                    let rest = l.split("]:").nth(1).unwrap_or("").trim();
+                    let kind = rest
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("Assertion")
+                        .to_string();
+                    let reason = rest
+                        .split("named:")
+                        .nth(1)
+                        .unwrap_or(rest)
+                        .trim()
+                        .trim_matches('"')
+                        .to_string();
+                    items.push(WakeLockItem {
+                        category: "PMSET".into(),
+                        kind,
+                        source,
+                        reason,
+                    });
+                }
+            }
+        }
+    }
+    WakeLockReport {
+        checked_at,
+        requires_admin: false,
+        items,
+        raw_note: None,
+    }
+}
+
+#[cfg(not(windows))]
+mod win_diag {
+    use std::collections::HashMap;
+    use std::process::Command;
+
+    pub fn fast_proc_map() -> HashMap<u32, (u32, String)> {
+        let mut map = HashMap::with_capacity(256);
+        if let Ok(out) = Command::new("ps")
+            .args(["-ax", "-o", "pid=,ppid=,comm="])
+            .output()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let mut parts = line.split_whitespace();
+                let Some(p_s) = parts.next() else { continue };
+                let Some(pp_s) = parts.next() else { continue };
+                let Some(comm) = parts.next() else { continue };
+                if let (Ok(pid), Ok(ppid)) = (p_s.parse::<u32>(), pp_s.parse::<u32>()) {
+                    let name = std::path::Path::new(comm)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| comm.to_string());
+                    map.insert(pid, (ppid, name));
+                }
+            }
+        }
+        map
+    }
+
+    pub fn foreground_window_info() -> Option<(isize, u32, String, String, String)> {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = Command::new("lsappinfo")
+                .args(["info", "-only", "name", "-only", "pid", "front"])
+                .output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut name = String::new();
+                let mut pid = 0u32;
+                for line in text.lines() {
+                    let l = line.trim();
+                    if let Some(rest) = l.strip_prefix("\"LSDisplayName\"=") {
+                        name = rest.trim_matches('"').to_string();
+                    } else if let Some(rest) = l.strip_prefix("\"pid\"=") {
+                        pid = rest.trim().parse::<u32>().unwrap_or(0);
+                    }
+                }
+                if pid > 0 && !name.is_empty() {
+                    return Some((pid as isize, pid, name.clone(), name, String::new()));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn clipboard_seq() -> u32 {
+        0
+    }
+
+    pub fn clipboard_owner_and_format() -> (u32, String, String, String, bool) {
+        (0, "Unknown".into(), String::new(), "DATA".into(), false)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Native Windows Startup Registry & StartupApproved Toggle (advapi32.dll)
 // ---------------------------------------------------------------------------
@@ -1465,6 +1755,13 @@ pub fn set_startup_enabled(name: &str, source: &str, enabled: bool) -> Result<()
     win_startup::set_entry_enabled(name, source, enabled)
 }
 
+#[cfg(not(windows))]
+mod win_startup {
+    pub fn set_entry_enabled(_name: &str, _source: &str, _enabled: bool) -> Result<(), String> {
+        Err("macOS の LaunchAgents 有効/無効切替は「システム設定 → ログイン項目」または launchctl から操作してください".into())
+    }
+}
+
 pub fn refresh_startup_entries() -> Vec<StartupEntry> {
     collect_startup_entries()
 }
@@ -1474,12 +1771,31 @@ pub fn run_new_task(cmd_line: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("コマンドを入力してください".into());
     }
-    Command::new("cmd.exe")
-        .args(["/C", "start", "", trimmed])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("起動エラー: {}", e))?;
-    Ok(())
+    #[cfg(windows)]
+    {
+        Command::new("cmd.exe")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("起動エラー: {}", e))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("sh")
+            .args(["-c", &format!("{} >/dev/null 2>&1 &", trimmed)])
+            .spawn()
+            .map_err(|e| format!("起動エラー: {}", e))?;
+        return Ok(());
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Command::new("sh")
+            .args(["-c", trimmed])
+            .spawn()
+            .map_err(|e| format!("起動エラー: {}", e))?;
+        Ok(())
+    }
 }
 
 pub fn query_process_extra(pid: u32) -> ProcessExtraDetails {
@@ -1503,51 +1819,87 @@ pub fn resume_process(pid: u32) -> Result<(), String> {
 }
 
 pub fn open_file_location(exe_path: &str) -> Result<(), String> {
-    let cleaned = extract_exe_from_command(exe_path);
-    if cleaned.is_empty() || cleaned == "—" {
-        return Err("実行パスを取得できませんでした（権限不足）".into());
-    }
+    #[cfg(windows)]
+    {
+        let cleaned = extract_exe_from_command(exe_path);
+        if cleaned.is_empty() || cleaned == "—" {
+            return Err("実行パスを取得できませんでした（権限不足）".into());
+        }
 
-    let normalized = normalize_win_path(&cleaned);
-    let path = std::path::Path::new(&normalized);
+        let normalized = normalize_win_path(&cleaned);
+        let path = std::path::Path::new(&normalized);
 
-    if path.is_dir() {
-        Command::new("explorer.exe")
-            .raw_arg(format!("\"{}\"", normalized))
-            .spawn()
-            .map_err(|e| format!("エクスプローラー起動失敗: {}", e))?;
-        return Ok(());
-    }
-
-    if path.exists() {
-        // Windows explorer.exe requires unquoted /select, followed by quoted path (raw_arg!)
-        Command::new("explorer.exe")
-            .raw_arg(format!("/select,\"{}\"", normalized))
-            .spawn()
-            .map_err(|e| format!("エクスプローラー起動失敗: {}", e))?;
-        return Ok(());
-    }
-
-    if let Some(parent) = path.parent() {
-        if parent.exists() {
-            let pstr = normalize_win_path(&parent.display().to_string());
+        if path.is_dir() {
             Command::new("explorer.exe")
-                .raw_arg(format!("\"{}\"", pstr))
+                .raw_arg(format!("\"{}\"", normalized))
                 .spawn()
                 .map_err(|e| format!("エクスプローラー起動失敗: {}", e))?;
             return Ok(());
         }
+
+        if path.exists() {
+            // Windows explorer.exe requires unquoted /select, followed by quoted path (raw_arg!)
+            Command::new("explorer.exe")
+                .raw_arg(format!("/select,\"{}\"", normalized))
+                .spawn()
+                .map_err(|e| format!("エクスプローラー起動失敗: {}", e))?;
+            return Ok(());
+        }
+
+        if let Some(parent) = path.parent() {
+            if parent.exists() {
+                let pstr = normalize_win_path(&parent.display().to_string());
+                Command::new("explorer.exe")
+                    .raw_arg(format!("\"{}\"", pstr))
+                    .spawn()
+                    .map_err(|e| format!("エクスプローラー起動失敗: {}", e))?;
+                return Ok(());
+            }
+        }
+
+        Err(format!("ファイルが見つかりません: {}", normalized))
     }
 
-    Err(format!("ファイルが見つかりません: {}", normalized))
+    #[cfg(target_os = "macos")]
+    {
+        let cleaned = exe_path.trim().trim_matches('"');
+        if cleaned.is_empty() || cleaned == "—" {
+            return Err("実行パスを取得できませんでした".into());
+        }
+        let path = std::path::Path::new(cleaned);
+        if path.exists() {
+            Command::new("open")
+                .args(["-R", cleaned])
+                .spawn()
+                .map_err(|e| format!("Finder 起動失敗: {}", e))?;
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            if parent.exists() {
+                Command::new("open")
+                    .arg(parent)
+                    .spawn()
+                    .map_err(|e| format!("Finder 起動失敗: {}", e))?;
+                return Ok(());
+            }
+        }
+        Err(format!("ファイルが見つかりません: {}", cleaned))
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Err(format!("未対応の OS です: {}", exe_path))
+    }
 }
 
+#[cfg(windows)]
 fn normalize_win_path(raw: &str) -> String {
     let s = raw.trim().trim_matches('"');
     let s = s.strip_prefix(r"\\?\").unwrap_or(s);
     s.replace('/', r"\")
 }
 
+#[allow(dead_code)]
 fn expand_env_vars(input: &str) -> String {
     if !input.contains('%') {
         return input.to_string();
@@ -1736,6 +2088,7 @@ pub struct MonitorSnapshot {
     pub updated_at: DateTime<Local>,
     pub host_name: String,
     pub os_name: String,
+    pub detected_model: String,
     pub cpu_brand: String,
     pub cpu_freq_mhz: u64,
     pub physical_cores: usize,
@@ -2220,6 +2573,7 @@ pub fn spawn_monitor_worker(
                 updated_at: Local::now(),
                 host_name: host_name.clone(),
                 os_name: os_name.clone(),
+                detected_model: detect_machine_profile().model_label.clone(),
                 cpu_brand,
                 cpu_freq_mhz,
                 physical_cores,
@@ -2405,6 +2759,7 @@ pub fn kill_process_tree(root_pid: u32, all_procs: &[ProcessEntry]) -> Result<us
     }
 }
 
+#[cfg(windows)]
 fn query_nvidia_smi() -> Option<GpuMetrics> {
     let out = Command::new("nvidia-smi")
         .args([
@@ -2451,6 +2806,98 @@ fn query_nvidia_smi() -> Option<GpuMetrics> {
     })
 }
 
+#[cfg(not(windows))]
+fn query_nvidia_smi() -> Option<GpuMetrics> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::OnceLock;
+        static MAC_GPU_INFO: OnceLock<(String, f64, Option<String>)> = OnceLock::new();
+        let (gpu_name, vram_total_mb, metal_ver) = MAC_GPU_INFO.get_or_init(|| {
+            let mut name = String::new();
+            let mut cores = String::new();
+            let mut vram_mb = 0.0_f64;
+            let mut metal = None;
+            if let Ok(out) = Command::new("system_profiler")
+                .args(["SPDisplaysDataType"])
+                .output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let l = line.trim();
+                    if name.is_empty() {
+                        if let Some(v) = l.strip_prefix("Chipset Model:") {
+                            name = v.trim().to_string();
+                        }
+                    }
+                    if cores.is_empty() {
+                        if let Some(v) = l.strip_prefix("Total Number of Cores:") {
+                            cores = v.trim().to_string();
+                        }
+                    }
+                    if vram_mb <= 0.0 {
+                        if let Some(v) = l
+                            .strip_prefix("VRAM (Total):")
+                            .or_else(|| l.strip_prefix("VRAM (Dynamic, Max):"))
+                        {
+                            let num: String = v.chars().filter(|c| c.is_ascii_digit()).collect();
+                            if let Ok(n) = num.parse::<f64>() {
+                                vram_mb = if v.contains("GB") { n * 1024.0 } else { n };
+                            }
+                        }
+                    }
+                    if metal.is_none() {
+                        if let Some(v) = l.strip_prefix("Metal Support:") {
+                            metal = Some(v.trim().to_string());
+                        }
+                    }
+                }
+            }
+            if !cores.is_empty() && !name.is_empty() {
+                name = format!("{} ({}-core GPU)", name, cores);
+            }
+            if name.is_empty() {
+                name = "Apple / Mac GPU".into();
+            }
+            // On Apple Silicon unified memory, system RAM is shared with GPU (~75% max Metal working set)
+            if vram_mb <= 0.0 {
+                if let Ok(out) = Command::new("sysctl").args(["-n", "hw.memsize"]).output() {
+                    if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
+                        vram_mb = (bytes as f64 / (1024.0 * 1024.0)) * 0.75;
+                    }
+                }
+            }
+            (name, vram_mb, metal)
+        });
+
+        return Some(GpuMetrics {
+            name: gpu_name.clone(),
+            util_pct: 0.0,
+            mem_ctrl_pct: None,
+            vram_used_mb: 0.0,
+            vram_total_mb: *vram_total_mb,
+            temp_c: None,
+            fan_pct: None,
+            power_w: None,
+            power_limit_w: None,
+            clock_core_mhz: None,
+            clock_mem_mhz: None,
+            driver_version: metal_ver.clone(),
+            pcie_gen: None,
+            pcie_width: None,
+            engine_3d_pct: 0.0,
+            engine_copy_pct: 0.0,
+            engine_decode_pct: 0.0,
+            engine_encode_pct: 0.0,
+            live_telemetry: true,
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
 fn collect_socket_briefs(pid_names: &HashMap<u32, String>) -> Vec<SocketBrief> {
     let Ok(out) = Command::new("netstat")
         .arg("-ano")
@@ -2500,6 +2947,7 @@ fn collect_socket_briefs(pid_names: &HashMap<u32, String>) -> Vec<SocketBrief> {
     rows
 }
 
+#[cfg(windows)]
 fn collect_startup_entries() -> Vec<StartupEntry> {
     let mut entries = Vec::new();
     for (root, subkey, label) in [
@@ -2548,6 +2996,90 @@ fn collect_startup_entries() -> Vec<StartupEntry> {
         }
     }
 
+    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    entries
+}
+
+#[cfg(not(windows))]
+fn collect_socket_briefs(pid_names: &HashMap<u32, String>) -> Vec<SocketBrief> {
+    let Ok(out) = Command::new("lsof").args(["-i", "-n", "-P"]).output() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut rows = Vec::new();
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 9 {
+            continue;
+        }
+        let Ok(pid) = cols[1].parse::<u32>() else {
+            continue;
+        };
+        let proto = cols[7];
+        if proto != "TCP" && proto != "UDP" {
+            continue;
+        }
+        let addr_field = cols[8];
+        let state = if cols.len() >= 10 {
+            let s = cols[9].trim_matches(['(', ')']);
+            if s == "LISTEN" { "LISTENING" } else { s }
+        } else if proto == "UDP" {
+            "UDP"
+        } else {
+            "ESTABLISHED"
+        };
+        let (local, remote) = match addr_field.split_once("->") {
+            Some((l, r)) => (l.to_string(), r.to_string()),
+            None => (addr_field.to_string(), "*:*".to_string()),
+        };
+        let proc_name = pid_names
+            .get(&pid)
+            .cloned()
+            .unwrap_or_else(|| cols[0].to_string());
+        rows.push(SocketBrief {
+            proto: proto.to_string(),
+            local,
+            remote,
+            state: state.to_string(),
+            pid,
+            proc_name,
+        });
+        if rows.len() >= 180 {
+            break;
+        }
+    }
+    rows
+}
+
+#[cfg(not(windows))]
+fn collect_startup_entries() -> Vec<StartupEntry> {
+    let mut entries = Vec::new();
+    let mut dirs_to_scan: Vec<(std::path::PathBuf, &str)> = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        dirs_to_scan.push((home.join("Library/LaunchAgents"), "USER AGENT"));
+    }
+    dirs_to_scan.push((std::path::PathBuf::from("/Library/LaunchAgents"), "SYS AGENT"));
+    dirs_to_scan.push((std::path::PathBuf::from("/Library/LaunchDaemons"), "SYS DAEMON"));
+
+    for (dir, label) in dirs_to_scan {
+        if let Ok(read) = std::fs::read_dir(&dir) {
+            for ent in read.flatten() {
+                let path = ent.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("plist") {
+                    let name = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    entries.push(StartupEntry {
+                        name,
+                        source: label.to_string(),
+                        command: path.display().to_string(),
+                        enabled: true,
+                    });
+                }
+            }
+        }
+    }
     entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     entries
 }

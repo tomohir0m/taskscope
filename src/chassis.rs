@@ -109,6 +109,78 @@ pub fn draw_chassis_cutaway(
             ja,
             p,
         ),
+        ChassisFormFactor::MacMini => draw_mac_mini(
+            painter,
+            area,
+            snap,
+            yen_per_kwh,
+            anim_time,
+            selected_part,
+            hover_pos,
+            clicked_pos,
+            ja,
+            p,
+        ),
+        ChassisFormFactor::MacStudio => draw_mac_studio(
+            painter,
+            area,
+            snap,
+            yen_per_kwh,
+            anim_time,
+            selected_part,
+            hover_pos,
+            clicked_pos,
+            ja,
+            p,
+        ),
+        ChassisFormFactor::MacPro => draw_mac_pro(
+            painter,
+            area,
+            snap,
+            yen_per_kwh,
+            anim_time,
+            selected_part,
+            hover_pos,
+            clicked_pos,
+            ja,
+            p,
+        ),
+        ChassisFormFactor::IMac => draw_imac(
+            painter,
+            area,
+            snap,
+            yen_per_kwh,
+            anim_time,
+            selected_part,
+            hover_pos,
+            clicked_pos,
+            ja,
+            p,
+        ),
+        ChassisFormFactor::MacBookPro => draw_macbook_pro(
+            painter,
+            area,
+            snap,
+            yen_per_kwh,
+            anim_time,
+            selected_part,
+            hover_pos,
+            clicked_pos,
+            ja,
+            p,
+        ),
+        ChassisFormFactor::MacBookAir => draw_macbook_air(
+            painter,
+            area,
+            snap,
+            yen_per_kwh,
+            anim_time,
+            selected_part,
+            hover_pos,
+            clicked_pos,
+            ja,
+            p,
+        ),
     }
 }
 
@@ -849,6 +921,835 @@ fn draw_laptop_cutaway(
         );
     }
     painter.text(Pos2::new(bat_zone.center().x, bat_zone.min.y + 13.0), Align2::CENTER_CENTER, bat_label, FontId::monospace(9.5), p.ink);
+
+    inter
+}
+
+fn draw_mac_header(
+    painter: &egui::Painter,
+    area: Rect,
+    snap: &MonitorSnapshot,
+    fallback_title: &str,
+    yen_per_kwh: f32,
+    p: &Palette,
+) {
+    let tp = &snap.thermal_power;
+    let yen_per_h = (tp.total_watts / 1000.0) * yen_per_kwh;
+    let left = if !snap.detected_model.is_empty() {
+        format!("{}  ·  {}", fallback_title, snap.detected_model)
+    } else {
+        fallback_title.to_string()
+    };
+    painter.text(
+        Pos2::new(area.min.x + 2.0, area.min.y + 8.0),
+        Align2::LEFT_CENTER,
+        truncate(&left, 62),
+        FontId::proportional(10.5),
+        p.ink,
+    );
+    painter.text(
+        Pos2::new(area.max.x - 2.0, area.min.y + 8.0),
+        Align2::RIGHT_CENTER,
+        format!("{:.0} W  ·  ¥{:.2}/h", tp.total_watts, yen_per_h),
+        FontId::monospace(9.5),
+        p.ink_mid,
+    );
+}
+
+/// 1. Mac mini — Bottom-cover-removed square unibody top-down cutaway
+#[allow(clippy::too_many_arguments)]
+fn draw_mac_mini(
+    painter: &egui::Painter,
+    area: Rect,
+    snap: &MonitorSnapshot,
+    yen_per_kwh: f32,
+    anim_time: f64,
+    selected_part: Option<ChassisPart>,
+    hover_pos: Option<Pos2>,
+    clicked_pos: Option<Pos2>,
+    ja: bool,
+    p: &Palette,
+) -> ChassisInteraction {
+    let mut inter = ChassisInteraction::default();
+    let tp = &snap.thermal_power;
+    let gpu = &snap.gpu;
+    let yen_per_h = (tp.total_watts / 1000.0) * yen_per_kwh;
+
+    draw_mac_header(
+        painter,
+        area,
+        snap,
+        if ja { "MAC MINI — 底面開放 内部レイアウト" } else { "MAC MINI — UNIBODY INTERNAL CUTAWAY" },
+        yen_per_kwh,
+        p,
+    );
+
+    let side = (area.width() - 24.0).min(area.height() - 28.0).max(200.0);
+    let body = Rect::from_center_size(
+        Pos2::new(area.center().x, area.min.y + 20.0 + (area.height() - 20.0) * 0.5),
+        Vec2::new(side, side),
+    );
+    // Machined aluminum rounded-square shell
+    painter.rect(body, Rounding::same(28.0), p.surface, Stroke::new(2.2_f32, p.rule_strong));
+    let inner = body.shrink(12.0);
+    painter.rect(inner, Rounding::same(20.0), p.well, Stroke::new(1.0_f32, p.hairline));
+
+    let cpu_col = thermal_color(tp.cpu_temp_c, p);
+    let gpu_temp = gpu.temp_c.unwrap_or(tp.cpu_temp_c);
+    let gpu_col = thermal_color(gpu_temp, p);
+
+    // Top-left: Massive circular centrifugal turbine blower (iconic Mac mini layout)
+    let fan_box = Rect::from_min_size(
+        Pos2::new(inner.min.x + 10.0, inner.min.y + 10.0),
+        Vec2::new(inner.width() * 0.44, inner.height() * 0.44),
+    );
+    draw_part_box(
+        painter,
+        fan_box,
+        ChassisPart::RearFan,
+        selected_part,
+        hover_pos,
+        clicked_pos,
+        p.card,
+        p.hairline,
+        p,
+        &mut inter,
+        format!("MAC MINI TURBINE FAN · {} RPM", tp.cpu_fan_rpm),
+    );
+    let fr = (fan_box.width().min(fan_box.height()) * 0.37).clamp(16.0, 48.0);
+    let rpm_spd = (tp.cpu_fan_rpm as f64 / 240.0).clamp(1.2, 11.0);
+    draw_spinning_fan(painter, Pos2::new(fan_box.center().x, fan_box.center().y - 6.0), fr, (anim_time * rpm_spd) as f32, cpu_col, p);
+    painter.text(
+        Pos2::new(fan_box.center().x, fan_box.max.y - 10.0),
+        Align2::CENTER_CENTER,
+        format!("BLOWER {} RPM", tp.cpu_fan_rpm),
+        FontId::monospace(8.5),
+        p.ink_mid,
+    );
+
+    // Top-right: Internal 150W PSU module
+    let psu_r = Rect::from_min_max(
+        Pos2::new(fan_box.max.x + 8.0, inner.min.y + 10.0),
+        Pos2::new(inner.max.x - 10.0, fan_box.max.y),
+    );
+    draw_part_box(
+        painter,
+        psu_r,
+        ChassisPart::Psu,
+        selected_part,
+        hover_pos,
+        clicked_pos,
+        p.card,
+        p.rule_strong,
+        p,
+        &mut inter,
+        format!("INTERNAL PSU · {:.0}W · ¥{:.2}/h", tp.total_watts, yen_per_h),
+    );
+    painter.text(Pos2::new(psu_r.center().x, psu_r.center().y - 14.0), Align2::CENTER_CENTER, "INTERNAL PSU", FontId::monospace(8.5), p.ink_dim);
+    painter.text(Pos2::new(psu_r.center().x, psu_r.center().y + 3.0), Align2::CENTER_CENTER, format!("{:.0} W", tp.total_watts), FontId::monospace(14.0), p.accent);
+    painter.text(Pos2::new(psu_r.center().x, psu_r.center().y + 20.0), Align2::CENTER_CENTER, format!("¥{:.2}/h", yen_per_h), FontId::monospace(8.5), p.ink_mid);
+
+    // Bottom half: Logic board with SoC (CPU + GPU), Unified RAM, NVMe NAND, Rear I/O
+    let lb = Rect::from_min_max(
+        Pos2::new(inner.min.x + 10.0, fan_box.max.y + 8.0),
+        Pos2::new(inner.max.x - 10.0, inner.max.y - 26.0),
+    );
+    draw_part_box(
+        painter,
+        lb,
+        ChassisPart::Motherboard,
+        selected_part,
+        hover_pos,
+        clicked_pos,
+        with_alpha(p.surface, 230),
+        p.hairline,
+        p,
+        &mut inter,
+        format!("LOGIC BOARD · {}", truncate(&snap.cpu_brand, 32)),
+    );
+
+    let pad = 8.0_f32;
+    let half_w = (lb.width() - pad * 3.0) * 0.5;
+    let half_h = (lb.height() - pad * 3.0) * 0.5;
+
+    let cpu_r = Rect::from_min_size(Pos2::new(lb.min.x + pad, lb.min.y + pad), Vec2::new(half_w, half_h));
+    let gpu_r = Rect::from_min_size(Pos2::new(cpu_r.max.x + pad, lb.min.y + pad), Vec2::new(half_w, half_h));
+    let ram_r = Rect::from_min_size(Pos2::new(lb.min.x + pad, cpu_r.max.y + pad), Vec2::new(half_w, half_h));
+    let ssd_r = Rect::from_min_size(Pos2::new(ram_r.max.x + pad, gpu_r.max.y + pad), Vec2::new(half_w, half_h));
+
+    draw_part_box(painter, cpu_r, ChassisPart::Cpu, selected_part, hover_pos, clicked_pos, with_alpha(cpu_col, 26), cpu_col, p, &mut inter, format!("SoC CPU · {:.1}% · {:.0}°C · {:.0}W", snap.cpu_total_pct, tp.cpu_temp_c, tp.cpu_watts));
+    painter.text(Pos2::new(cpu_r.center().x, cpu_r.center().y - 7.0), Align2::CENTER_CENTER, format!("CPU {:.0}%", snap.cpu_total_pct), FontId::monospace(10.5), p.ink);
+    painter.text(Pos2::new(cpu_r.center().x, cpu_r.center().y + 8.0), Align2::CENTER_CENTER, format!("{:.0}°C · {}C", tp.cpu_temp_c, snap.logical_cores), FontId::monospace(8.5), cpu_col);
+
+    draw_part_box(painter, gpu_r, ChassisPart::Gpu, selected_part, hover_pos, clicked_pos, with_alpha(gpu_col, 26), gpu_col, p, &mut inter, format!("SoC GPU · {:.1}% · {}", gpu.util_pct, gpu.name));
+    painter.text(Pos2::new(gpu_r.center().x, gpu_r.center().y - 7.0), Align2::CENTER_CENTER, format!("GPU {:.0}%", gpu.util_pct), FontId::monospace(10.5), p.ink);
+    painter.text(Pos2::new(gpu_r.center().x, gpu_r.center().y + 8.0), Align2::CENTER_CENTER, format!("{:.0} MB", gpu.vram_used_mb), FontId::monospace(8.5), gpu_col);
+
+    draw_part_box(painter, ram_r, ChassisPart::Ram, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("UNIFIED MEMORY · {:.1}/{:.0} GB", snap.ram_used_gb, snap.ram_total_gb));
+    painter.text(ram_r.center(), Align2::CENTER_CENTER, format!("RAM {:.1}/{:.0} GB", snap.ram_used_gb, snap.ram_total_gb), FontId::monospace(9.0), p.ink);
+
+    let disk_rate = snap.disk_read_kbs + snap.disk_write_kbs;
+    draw_part_box(painter, ssd_r, ChassisPart::Storage, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("APPLE SSD · {}", format_rate_kbs(disk_rate)));
+    painter.text(ssd_r.center(), Align2::CENTER_CENTER, format!("SSD {}", format_rate_kbs(disk_rate)), FontId::monospace(9.0), p.ink);
+
+    // Rear I/O bar (Thunderbolt / HDMI / Ethernet / Net rate)
+    let io_r = Rect::from_min_max(
+        Pos2::new(inner.min.x + 18.0, inner.max.y - 21.0),
+        Pos2::new(inner.max.x - 18.0, inner.max.y - 5.0),
+    );
+    draw_part_box(
+        painter,
+        io_r,
+        ChassisPart::Network,
+        selected_part,
+        hover_pos,
+        clicked_pos,
+        p.card,
+        p.hairline,
+        p,
+        &mut inter,
+        format!("REAR I/O (TB4 / HDMI / ETH) · ↓{} ↑{}", format_rate_kbs(snap.net_rx_kbs), format_rate_kbs(snap.net_tx_kbs)),
+    );
+    painter.text(
+        io_r.center(),
+        Align2::CENTER_CENTER,
+        format!("TB4 · HDMI · ETH  |  ↓{} ↑{}", format_rate_kbs(snap.net_rx_kbs), format_rate_kbs(snap.net_tx_kbs)),
+        FontId::monospace(8.0),
+        p.ink_mid,
+    );
+
+    inter
+}
+
+/// 2. Mac Studio — Tall machined aluminum block front/internal vertical thermal stack cutaway
+#[allow(clippy::too_many_arguments)]
+fn draw_mac_studio(
+    painter: &egui::Painter,
+    area: Rect,
+    snap: &MonitorSnapshot,
+    yen_per_kwh: f32,
+    anim_time: f64,
+    selected_part: Option<ChassisPart>,
+    hover_pos: Option<Pos2>,
+    clicked_pos: Option<Pos2>,
+    ja: bool,
+    p: &Palette,
+) -> ChassisInteraction {
+    let mut inter = ChassisInteraction::default();
+    let tp = &snap.thermal_power;
+    let gpu = &snap.gpu;
+    let yen_per_h = (tp.total_watts / 1000.0) * yen_per_kwh;
+
+    draw_mac_header(
+        painter,
+        area,
+        snap,
+        if ja { "MAC STUDIO — 縦型サーマルスタック 内部構造図" } else { "MAC STUDIO — VERTICAL THERMAL STACK CUTAWAY" },
+        yen_per_kwh,
+        p,
+    );
+
+    let max_h = (area.height() - 28.0).max(210.0);
+    let w = (max_h * 1.18).min(area.width() - 24.0);
+    let h = (w / 1.18).min(max_h);
+    let body = Rect::from_center_size(
+        Pos2::new(area.center().x, area.min.y + 20.0 + (area.height() - 20.0) * 0.5),
+        Vec2::new(w, h),
+    );
+
+    painter.rect(body, Rounding::same(22.0), p.surface, Stroke::new(2.2_f32, p.rule_strong));
+    let inner = body.shrink(11.0);
+    painter.rect(inner, Rounding::same(14.0), p.well, Stroke::new(1.0_f32, p.hairline));
+
+    let cpu_col = thermal_color(tp.cpu_temp_c, p);
+    let gpu_temp = gpu.temp_c.unwrap_or(tp.cpu_temp_c);
+    let gpu_col = thermal_color(gpu_temp, p);
+
+    // Top deck: Twin massive double-sided centrifugal blowers
+    let blower_h = inner.height() * 0.34;
+    let b_gap = 10.0_f32;
+    let bw = (inner.width() - 20.0 - b_gap) * 0.5;
+    let lblow = Rect::from_min_size(Pos2::new(inner.min.x + 10.0, inner.min.y + 8.0), Vec2::new(bw, blower_h));
+    let rblow = Rect::from_min_size(Pos2::new(lblow.max.x + b_gap, inner.min.y + 8.0), Vec2::new(bw, blower_h));
+
+    draw_part_box(painter, lblow, ChassisPart::RearFan, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("LEFT BLOWER · {} RPM", tp.cpu_fan_rpm));
+    draw_part_box(painter, rblow, ChassisPart::FrontFans, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("RIGHT BLOWER · {} RPM", tp.case_fan_rpm));
+
+    let br = (bw.min(blower_h) * 0.35).clamp(14.0, 36.0);
+    let spd = (tp.cpu_fan_rpm as f64 / 240.0).clamp(1.2, 11.0);
+    draw_spinning_fan(painter, lblow.center(), br, (anim_time * spd) as f32, cpu_col, p);
+    draw_spinning_fan(painter, rblow.center(), br, -(anim_time * spd * 0.95) as f32, gpu_col, p);
+
+    // Middle deck: Finned Copper/Aluminum Thermal Module + M-Series Max/Ultra SoC
+    let mid_top = lblow.max.y + 8.0;
+    let mid_h = inner.height() * 0.34;
+    let soc_zone = Rect::from_min_size(Pos2::new(inner.min.x + 10.0, mid_top), Vec2::new(inner.width() - 20.0, mid_h));
+    painter.rect(soc_zone, Rounding::same(6.0), with_alpha(p.surface, 230), Stroke::new(1.0_f32, p.hairline));
+
+    // Subtle vertical cooling fin lines across heatsink
+    let fin_col = with_alpha(p.warn, 55);
+    let fins = 18;
+    for i in 1..fins {
+        let fx = soc_zone.min.x + (i as f32 / fins as f32) * soc_zone.width();
+        painter.line_segment([Pos2::new(fx, soc_zone.min.y + 3.0), Pos2::new(fx, soc_zone.max.y - 3.0)], Stroke::new(0.8_f32, fin_col));
+    }
+
+    let cw = (soc_zone.width() - 32.0) / 3.0;
+    let cpu_r = Rect::from_min_size(Pos2::new(soc_zone.min.x + 8.0, soc_zone.min.y + 8.0), Vec2::new(cw, soc_zone.height() - 16.0));
+    let gpu_r = Rect::from_min_size(Pos2::new(cpu_r.max.x + 8.0, soc_zone.min.y + 8.0), Vec2::new(cw, soc_zone.height() - 16.0));
+    let mem_r = Rect::from_min_size(Pos2::new(gpu_r.max.x + 8.0, soc_zone.min.y + 8.0), Vec2::new(cw, soc_zone.height() - 16.0));
+
+    draw_part_box(painter, cpu_r, ChassisPart::Cpu, selected_part, hover_pos, clicked_pos, with_alpha(cpu_col, 30), cpu_col, p, &mut inter, format!("M-SERIES CPU · {:.1}% · {:.0}°C · {:.0}W", snap.cpu_total_pct, tp.cpu_temp_c, tp.cpu_watts));
+    painter.text(Pos2::new(cpu_r.center().x, cpu_r.center().y - 9.0), Align2::CENTER_CENTER, format!("CPU {:.0}%", snap.cpu_total_pct), FontId::monospace(11.0), p.ink);
+    painter.text(Pos2::new(cpu_r.center().x, cpu_r.center().y + 8.0), Align2::CENTER_CENTER, format!("{:.0}°C · {:.0}W", tp.cpu_temp_c, tp.cpu_watts), FontId::monospace(8.5), cpu_col);
+
+    draw_part_box(painter, gpu_r, ChassisPart::Gpu, selected_part, hover_pos, clicked_pos, with_alpha(gpu_col, 30), gpu_col, p, &mut inter, format!("STUDIO GPU · {:.1}% · {:.0} MB", gpu.util_pct, gpu.vram_used_mb));
+    painter.text(Pos2::new(gpu_r.center().x, gpu_r.center().y - 9.0), Align2::CENTER_CENTER, format!("GPU {:.0}%", gpu.util_pct), FontId::monospace(11.0), p.ink);
+    painter.text(Pos2::new(gpu_r.center().x, gpu_r.center().y + 8.0), Align2::CENTER_CENTER, format!("{:.0} MB", gpu.vram_used_mb), FontId::monospace(8.5), gpu_col);
+
+    draw_part_box(painter, mem_r, ChassisPart::Ram, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("UNIFIED RAM · {:.1}/{:.0} GB", snap.ram_used_gb, snap.ram_total_gb));
+    painter.text(Pos2::new(mem_r.center().x, mem_r.center().y - 8.0), Align2::CENTER_CENTER, "UNIFIED", FontId::monospace(8.5), p.ink_dim);
+    painter.text(Pos2::new(mem_r.center().x, mem_r.center().y + 7.0), Align2::CENTER_CENTER, format!("{:.1}/{:.0}G", snap.ram_used_gb, snap.ram_total_gb), FontId::monospace(9.5), p.ink);
+
+    // Bottom deck: 370W Circular PSU + SSD + Front SDXC/TB4 I/O
+    let bot_top = soc_zone.max.y + 8.0;
+    let bot_h = (inner.max.y - bot_top - 8.0).max(34.0);
+    let psu_w = (inner.width() - 28.0) * 0.44;
+    let ssd_w = (inner.width() - 28.0) * 0.28;
+    let io_w = (inner.width() - 28.0) - psu_w - ssd_w - 8.0;
+
+    let psu_r = Rect::from_min_size(Pos2::new(inner.min.x + 10.0, bot_top), Vec2::new(psu_w, bot_h));
+    let ssd_r = Rect::from_min_size(Pos2::new(psu_r.max.x + 8.0, bot_top), Vec2::new(ssd_w, bot_h));
+    let net_r = Rect::from_min_size(Pos2::new(ssd_r.max.x + 8.0, bot_top), Vec2::new(io_w, bot_h));
+
+    draw_part_box(painter, psu_r, ChassisPart::Psu, selected_part, hover_pos, clicked_pos, p.card, p.rule_strong, p, &mut inter, format!("STUDIO 370W PSU · {:.0}W · ¥{:.2}/h", tp.total_watts, yen_per_h));
+    painter.text(Pos2::new(psu_r.center().x, psu_r.center().y - 7.0), Align2::CENTER_CENTER, format!("PSU {:.0} W", tp.total_watts), FontId::monospace(10.5), p.accent);
+    painter.text(Pos2::new(psu_r.center().x, psu_r.center().y + 9.0), Align2::CENTER_CENTER, format!("¥{:.2}/h · 360°吸気", yen_per_h), FontId::monospace(8.0), p.ink_mid);
+
+    let disk_rate = snap.disk_read_kbs + snap.disk_write_kbs;
+    draw_part_box(painter, ssd_r, ChassisPart::Storage, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("MODULAR SSD · {}", format_rate_kbs(disk_rate)));
+    painter.text(ssd_r.center(), Align2::CENTER_CENTER, format!("SSD\n{}", format_rate_kbs(disk_rate)), FontId::monospace(8.5), p.ink);
+
+    draw_part_box(painter, net_r, ChassisPart::Network, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("10GbE / TB4 / SDXC · ↓{} ↑{}", format_rate_kbs(snap.net_rx_kbs), format_rate_kbs(snap.net_tx_kbs)));
+    painter.text(net_r.center(), Align2::CENTER_CENTER, format!("10GbE\n↓{}", format_rate_kbs(snap.net_rx_kbs)), FontId::monospace(8.0), p.ink_mid);
+
+    // Animated upward airflow arrows (intake bottom -> exhaust top rear)
+    let phase = ((anim_time * 1.4) % 1.0) as f32;
+    for frac in [0.22_f32, 0.78] {
+        let ax = inner.min.x + inner.width() * frac;
+        let ay = inner.max.y - 16.0 - phase * (inner.height() - 32.0);
+        painter.text(Pos2::new(ax, ay), Align2::CENTER_CENTER, "▲", FontId::monospace(10.0), with_alpha(p.accent, 140));
+    }
+
+    inter
+}
+
+/// 3. Mac Pro — Stainless steel space-frame tower side-open cutaway (3 axial fans + PCIe/MPX + DIMM)
+#[allow(clippy::too_many_arguments)]
+fn draw_mac_pro(
+    painter: &egui::Painter,
+    area: Rect,
+    snap: &MonitorSnapshot,
+    yen_per_kwh: f32,
+    anim_time: f64,
+    selected_part: Option<ChassisPart>,
+    hover_pos: Option<Pos2>,
+    clicked_pos: Option<Pos2>,
+    ja: bool,
+    p: &Palette,
+) -> ChassisInteraction {
+    let mut inter = ChassisInteraction::default();
+    let tp = &snap.thermal_power;
+    let gpu = &snap.gpu;
+    let yen_per_h = (tp.total_watts / 1000.0) * yen_per_kwh;
+
+    draw_mac_header(
+        painter,
+        area,
+        snap,
+        if ja { "MAC PRO — タワー側面開放 内部パーツ図" } else { "MAC PRO — STAINLESS TOWER INTERNAL CUTAWAY" },
+        yen_per_kwh,
+        p,
+    );
+
+    let max_h = (area.height() - 42.0).max(210.0);
+    let w = (max_h * 1.15).min(area.width() - 28.0);
+    let h = (w / 1.15).min(max_h);
+    let body = Rect::from_center_size(
+        Pos2::new(area.center().x, area.min.y + 26.0 + (area.height() - 32.0) * 0.5),
+        Vec2::new(w, h),
+    );
+
+    // Iconic stainless steel top handle rails & feet
+    let rail_s = Stroke::new(3.0_f32, p.rule_strong);
+    painter.line_segment([Pos2::new(body.min.x + 22.0, body.min.y - 8.0), Pos2::new(body.max.x - 22.0, body.min.y - 8.0)], rail_s);
+    painter.line_segment([Pos2::new(body.min.x + 22.0, body.min.y - 8.0), Pos2::new(body.min.x + 22.0, body.min.y)], rail_s);
+    painter.line_segment([Pos2::new(body.max.x - 22.0, body.min.y - 8.0), Pos2::new(body.max.x - 22.0, body.min.y)], rail_s);
+    painter.line_segment([Pos2::new(body.min.x + 26.0, body.max.y), Pos2::new(body.min.x + 26.0, body.max.y + 8.0)], rail_s);
+    painter.line_segment([Pos2::new(body.max.x - 26.0, body.max.y), Pos2::new(body.max.x - 26.0, body.max.y + 8.0)], rail_s);
+
+    painter.rect(body, Rounding::same(8.0), p.surface, Stroke::new(2.2_f32, p.rule_strong));
+    let inner = body.shrink(10.0);
+    painter.rect(inner, Rounding::same(4.0), p.well, Stroke::new(1.0_f32, p.hairline));
+
+    let cpu_col = thermal_color(tp.cpu_temp_c, p);
+    let gpu_temp = gpu.temp_c.unwrap_or(tp.cpu_temp_c);
+    let gpu_col = thermal_color(gpu_temp, p);
+
+    // Right wall: 3 massive front axial intake fans (signature Mac Pro lattice intake)
+    let fan_col_w = (inner.width() * 0.19).clamp(44.0, 86.0);
+    let front_col = Rect::from_min_max(
+        Pos2::new(inner.max.x - fan_col_w - 4.0, inner.min.y + 6.0),
+        Pos2::new(inner.max.x - 4.0, inner.max.y - 6.0),
+    );
+    draw_part_box(painter, front_col, ChassisPart::FrontFans, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("3× AXIAL INTAKE FANS · {} RPM", tp.case_fan_rpm));
+    let fan_r = ((front_col.height() / 6.6).min(front_col.width() * 0.40)).clamp(11.0, 26.0);
+    let spd = (tp.case_fan_rpm as f64 / 230.0).clamp(1.2, 10.0);
+    for i in 0..3 {
+        let fy = front_col.min.y + front_col.height() * (0.18 + i as f32 * 0.32);
+        draw_spinning_fan(painter, Pos2::new(front_col.center().x, fy), fan_r, (anim_time * spd + i as f64) as f32, p.accent, p);
+    }
+
+    // Left main chamber
+    let main_r = Rect::from_min_max(
+        Pos2::new(inner.min.x + 6.0, inner.min.y + 6.0),
+        Pos2::new(front_col.min.x - 8.0, inner.max.y - 6.0),
+    );
+
+    // Top row: Central CPU thermal shroud + RAM bank
+    let top_h = main_r.height() * 0.36;
+    let cpu_r = Rect::from_min_size(main_r.min, Vec2::new(main_r.width() * 0.58, top_h));
+    let ram_r = Rect::from_min_max(
+        Pos2::new(cpu_r.max.x + 8.0, main_r.min.y),
+        Pos2::new(main_r.max.x, main_r.min.y + top_h),
+    );
+    draw_part_box(painter, cpu_r, ChassisPart::Cpu, selected_part, hover_pos, clicked_pos, with_alpha(cpu_col, 26), cpu_col, p, &mut inter, format!("MAC PRO CPU · {:.1}% · {:.0}°C · {:.0}W", snap.cpu_total_pct, tp.cpu_temp_c, tp.cpu_watts));
+    painter.text(Pos2::new(cpu_r.center().x, cpu_r.center().y - 10.0), Align2::CENTER_CENTER, format!("CPU {:.0}% ({}C)", snap.cpu_total_pct, snap.logical_cores), FontId::monospace(10.5), p.ink);
+    painter.text(Pos2::new(cpu_r.center().x, cpu_r.center().y + 9.0), Align2::CENTER_CENTER, format!("{:.0}°C · {:.0}W", tp.cpu_temp_c, tp.cpu_watts), FontId::monospace(9.0), cpu_col);
+
+    draw_part_box(painter, ram_r, ChassisPart::Ram, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("MEMORY BANK · {:.1}/{:.0} GB", snap.ram_used_gb, snap.ram_total_gb));
+    painter.text(Pos2::new(ram_r.center().x, ram_r.center().y - 8.0), Align2::CENTER_CENTER, "DIMM / UNIFIED", FontId::monospace(8.5), p.ink_dim);
+    painter.text(Pos2::new(ram_r.center().x, ram_r.center().y + 8.0), Align2::CENTER_CENTER, format!("{:.1}/{:.0} GB", snap.ram_used_gb, snap.ram_total_gb), FontId::monospace(9.5), p.ink);
+
+    // Middle row: Full-length PCIe / MPX GPU Expansion Bay
+    let pcie_top = cpu_r.max.y + 8.0;
+    let pcie_h = main_r.height() * 0.34;
+    let gpu_r = Rect::from_min_size(Pos2::new(main_r.min.x, pcie_top), Vec2::new(main_r.width(), pcie_h));
+    draw_part_box(painter, gpu_r, ChassisPart::Gpu, selected_part, hover_pos, clicked_pos, with_alpha(gpu_col, 24), gpu_col, p, &mut inter, format!("PCIe / MPX GPU · {:.1}% · {:.0} MB", gpu.util_pct, gpu.vram_used_mb));
+    painter.text(Pos2::new(gpu_r.min.x + 10.0, gpu_r.min.y + 13.0), Align2::LEFT_CENTER, format!("PCIe / MPX BAY · {}", truncate(&gpu.name, 26)), FontId::monospace(9.0), p.ink);
+    painter.text(Pos2::new(gpu_r.min.x + 10.0, gpu_r.max.y - 14.0), Align2::LEFT_CENTER, format!("GPU {:.1}% · VRAM {:.0} MB · {:.0}°C · {:.0}W", gpu.util_pct, gpu.vram_used_mb, gpu_temp, tp.gpu_watts), FontId::monospace(9.0), gpu_col);
+
+    // Bottom row: 1.4kW PSU + Storage + 10GbE I/O
+    let bot_top = gpu_r.max.y + 8.0;
+    let bot_h = (main_r.max.y - bot_top).max(34.0);
+    let psu_w = main_r.width() * 0.44;
+    let ssd_w = main_r.width() * 0.28;
+    let psu_r = Rect::from_min_size(Pos2::new(main_r.min.x, bot_top), Vec2::new(psu_w, bot_h));
+    let ssd_r = Rect::from_min_size(Pos2::new(psu_r.max.x + 8.0, bot_top), Vec2::new(ssd_w, bot_h));
+    let net_r = Rect::from_min_max(Pos2::new(ssd_r.max.x + 8.0, bot_top), Pos2::new(main_r.max.x, main_r.max.y));
+
+    draw_part_box(painter, psu_r, ChassisPart::Psu, selected_part, hover_pos, clicked_pos, p.card, p.rule_strong, p, &mut inter, format!("MAC PRO PSU · {:.0}W · ¥{:.2}/h", tp.total_watts, yen_per_h));
+    painter.text(Pos2::new(psu_r.center().x, psu_r.center().y - 7.0), Align2::CENTER_CENTER, format!("PSU {:.0} W", tp.total_watts), FontId::monospace(10.5), p.accent);
+    painter.text(Pos2::new(psu_r.center().x, psu_r.center().y + 9.0), Align2::CENTER_CENTER, format!("¥{:.2}/h", yen_per_h), FontId::monospace(8.5), p.ink_mid);
+
+    let disk_rate = snap.disk_read_kbs + snap.disk_write_kbs;
+    draw_part_box(painter, ssd_r, ChassisPart::Storage, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("SSD STORAGE · {}", format_rate_kbs(disk_rate)));
+    painter.text(ssd_r.center(), Align2::CENTER_CENTER, format!("SSD\n{}", format_rate_kbs(disk_rate)), FontId::monospace(8.5), p.ink);
+
+    draw_part_box(painter, net_r, ChassisPart::Network, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("DUAL 10GbE · ↓{} ↑{}", format_rate_kbs(snap.net_rx_kbs), format_rate_kbs(snap.net_tx_kbs)));
+    painter.text(net_r.center(), Align2::CENTER_CENTER, format!("10GbE\n↓{}", format_rate_kbs(snap.net_rx_kbs)), FontId::monospace(8.0), p.ink_mid);
+
+    // Laminar right-to-left airflow arrows
+    let phase = ((anim_time * 1.3) % 1.0) as f32;
+    for frac in [0.24_f32, 0.54] {
+        let ay = inner.min.y + inner.height() * frac;
+        let ax = front_col.min.x - 10.0 - phase * (main_r.width() - 20.0);
+        painter.text(Pos2::new(ax, ay), Align2::CENTER_CENTER, "◀", FontId::monospace(10.0), with_alpha(p.accent, 130));
+    }
+
+    inter
+}
+
+/// 4. iMac — Rear-enclosure-removed ultra-thin all-in-one (compact chin logic board + twin micro fans + stand)
+#[allow(clippy::too_many_arguments)]
+fn draw_imac(
+    painter: &egui::Painter,
+    area: Rect,
+    snap: &MonitorSnapshot,
+    yen_per_kwh: f32,
+    anim_time: f64,
+    selected_part: Option<ChassisPart>,
+    hover_pos: Option<Pos2>,
+    clicked_pos: Option<Pos2>,
+    ja: bool,
+    p: &Palette,
+) -> ChassisInteraction {
+    let mut inter = ChassisInteraction::default();
+    let tp = &snap.thermal_power;
+    let gpu = &snap.gpu;
+    let yen_per_h = (tp.total_watts / 1000.0) * yen_per_kwh;
+
+    draw_mac_header(
+        painter,
+        area,
+        snap,
+        if ja { "IMAC — 背面パネル開放 オールインワン内部図" } else { "IMAC — ALL-IN-ONE REAR CUTAWAY" },
+        yen_per_kwh,
+        p,
+    );
+
+    let avail_h = (area.height() - 30.0).max(220.0);
+    let stand_h = (avail_h * 0.16).clamp(26.0, 48.0);
+    let disp_h = avail_h - stand_h - 6.0;
+    let disp_w = (disp_h * 1.56).min(area.width() - 20.0);
+    let disp_rect = Rect::from_min_size(
+        Pos2::new(area.center().x - disp_w * 0.5, area.min.y + 20.0),
+        Vec2::new(disp_w, disp_h),
+    );
+
+    // Iconic aluminum L-stand underneath
+    let neck_w = (disp_w * 0.18).clamp(44.0, 86.0);
+    let neck = Rect::from_min_size(
+        Pos2::new(disp_rect.center().x - neck_w * 0.5, disp_rect.max.y - 2.0),
+        Vec2::new(neck_w, stand_h),
+    );
+    painter.rect(neck, Rounding::same(2.0), p.surface, Stroke::new(1.5_f32, p.rule_strong));
+    let foot = Rect::from_min_size(
+        Pos2::new(disp_rect.center().x - neck_w * 1.1, neck.max.y - 5.0),
+        Vec2::new(neck_w * 2.2, 6.0),
+    );
+    painter.rect(foot, Rounding::same(2.0), p.surface, Stroke::new(1.5_f32, p.rule_strong));
+
+    // Ultra-thin Display Body
+    painter.rect(disp_rect, Rounding::same(10.0), p.surface, Stroke::new(2.0_f32, p.rule_strong));
+    let inner = disp_rect.shrink(9.0);
+    painter.rect(inner, Rounding::same(6.0), p.well, Stroke::new(1.0_f32, p.hairline));
+
+    let cpu_col = thermal_color(tp.cpu_temp_c, p);
+    let gpu_temp = gpu.temp_c.unwrap_or(tp.cpu_temp_c);
+    let gpu_col = thermal_color(gpu_temp, p);
+
+    // Upper 48%: Thin Retina display backlight plane & top I/O summary
+    let upper_h = inner.height() * 0.44;
+    let upper_r = Rect::from_min_size(inner.min, Vec2::new(inner.width(), upper_h));
+    painter.text(
+        Pos2::new(upper_r.center().x, upper_r.center().y - 12.0),
+        Align2::CENTER_CENTER,
+        if ja { "4.5K / 5K RETINA ディスプレイ背面バックライト層" } else { "RETINA DISPLAY BACKLIGHT PLANE" },
+        FontId::monospace(9.0),
+        p.ink_dim,
+    );
+    painter.text(
+        Pos2::new(upper_r.center().x, upper_r.center().y + 8.0),
+        Align2::CENTER_CENTER,
+        format!("SYSTEM {:.0} W  ·  ¥{:.2}/h  ·  NET ↓{} ↑{}", tp.total_watts, yen_per_h, format_rate_kbs(snap.net_rx_kbs), format_rate_kbs(snap.net_tx_kbs)),
+        FontId::monospace(9.5),
+        p.ink_mid,
+    );
+
+    // Lower 52%: Iconic compact iMac "chin" logic board, twin blowers, speakers, heatpipes
+    let chin = Rect::from_min_max(
+        Pos2::new(inner.min.x + 6.0, upper_r.max.y + 4.0),
+        Pos2::new(inner.max.x - 6.0, inner.max.y - 6.0),
+    );
+    draw_part_box(painter, chin, ChassisPart::Motherboard, selected_part, hover_pos, clicked_pos, with_alpha(p.surface, 230), p.hairline, p, &mut inter, format!("IMAC LOGIC BOARD · {}", truncate(&snap.cpu_brand, 28)));
+
+    let fan_w = (chin.width() * 0.16).clamp(44.0, 78.0);
+    let lfan = Rect::from_min_size(Pos2::new(chin.min.x + 8.0, chin.min.y + 8.0), Vec2::new(fan_w, chin.height() - 16.0));
+    let rfan = Rect::from_min_size(Pos2::new(chin.max.x - 8.0 - fan_w, chin.min.y + 8.0), Vec2::new(fan_w, chin.height() - 16.0));
+    draw_part_box(painter, lfan, ChassisPart::RearFan, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("LEFT MICRO BLOWER · {} RPM", tp.cpu_fan_rpm));
+    draw_part_box(painter, rfan, ChassisPart::FrontFans, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("RIGHT MICRO BLOWER · {} RPM", tp.case_fan_rpm));
+
+    let br = (fan_w * 0.36).min(lfan.height() * 0.34).clamp(11.0, 24.0);
+    let spd = (tp.cpu_fan_rpm as f64 / 250.0).clamp(1.2, 10.0);
+    draw_spinning_fan(painter, lfan.center(), br, (anim_time * spd) as f32, cpu_col, p);
+    draw_spinning_fan(painter, rfan.center(), br, -(anim_time * spd) as f32, gpu_col, p);
+
+    // Copper heatpipe bar linking twin fans through central SoC
+    let py = chin.min.y + chin.height() * 0.34;
+    painter.line_segment([Pos2::new(lfan.max.x, py), Pos2::new(rfan.min.x, py)], Stroke::new(4.0_f32, with_alpha(p.warn, 150)));
+
+    let mid_l = lfan.max.x + 8.0;
+    let mid_r = rfan.min.x - 8.0;
+    let mid_w = (mid_r - mid_l).max(120.0);
+    let cw = (mid_w - 16.0) / 3.0;
+    let top_row_h = (chin.height() - 22.0) * 0.56;
+    let bot_row_h = (chin.height() - 22.0) - top_row_h;
+
+    let cpu_r = Rect::from_min_size(Pos2::new(mid_l, chin.min.y + 8.0), Vec2::new(cw, top_row_h));
+    let gpu_r = Rect::from_min_size(Pos2::new(cpu_r.max.x + 8.0, chin.min.y + 8.0), Vec2::new(cw, top_row_h));
+    let ram_r = Rect::from_min_size(Pos2::new(gpu_r.max.x + 8.0, chin.min.y + 8.0), Vec2::new(cw, top_row_h));
+
+    let ssd_r = Rect::from_min_size(Pos2::new(mid_l, cpu_r.max.y + 6.0), Vec2::new(mid_w * 0.5 - 4.0, bot_row_h));
+    let psu_r = Rect::from_min_size(Pos2::new(ssd_r.max.x + 8.0, cpu_r.max.y + 6.0), Vec2::new(mid_w * 0.5 - 4.0, bot_row_h));
+
+    draw_part_box(painter, cpu_r, ChassisPart::Cpu, selected_part, hover_pos, clicked_pos, with_alpha(cpu_col, 26), cpu_col, p, &mut inter, format!("iMac CPU · {:.1}% · {:.0}°C", snap.cpu_total_pct, tp.cpu_temp_c));
+    painter.text(Pos2::new(cpu_r.center().x, cpu_r.center().y - 7.0), Align2::CENTER_CENTER, format!("CPU {:.0}%", snap.cpu_total_pct), FontId::monospace(10.0), p.ink);
+    painter.text(Pos2::new(cpu_r.center().x, cpu_r.center().y + 7.0), Align2::CENTER_CENTER, format!("{:.0}°C", tp.cpu_temp_c), FontId::monospace(8.5), cpu_col);
+
+    draw_part_box(painter, gpu_r, ChassisPart::Gpu, selected_part, hover_pos, clicked_pos, with_alpha(gpu_col, 26), gpu_col, p, &mut inter, format!("iMac GPU · {:.1}% · {:.0} MB", gpu.util_pct, gpu.vram_used_mb));
+    painter.text(Pos2::new(gpu_r.center().x, gpu_r.center().y - 7.0), Align2::CENTER_CENTER, format!("GPU {:.0}%", gpu.util_pct), FontId::monospace(10.0), p.ink);
+    painter.text(Pos2::new(gpu_r.center().x, gpu_r.center().y + 7.0), Align2::CENTER_CENTER, format!("{:.0}MB", gpu.vram_used_mb), FontId::monospace(8.5), gpu_col);
+
+    draw_part_box(painter, ram_r, ChassisPart::Ram, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("MEMORY · {:.1}/{:.0} GB", snap.ram_used_gb, snap.ram_total_gb));
+    painter.text(ram_r.center(), Align2::CENTER_CENTER, format!("RAM\n{:.1}/{:.0}G", snap.ram_used_gb, snap.ram_total_gb), FontId::monospace(8.5), p.ink);
+
+    let disk_rate = snap.disk_read_kbs + snap.disk_write_kbs;
+    draw_part_box(painter, ssd_r, ChassisPart::Storage, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("APPLE SSD · {}", format_rate_kbs(disk_rate)));
+    painter.text(ssd_r.center(), Align2::CENTER_CENTER, format!("SSD {}", format_rate_kbs(disk_rate)), FontId::monospace(8.5), p.ink);
+
+    draw_part_box(painter, psu_r, ChassisPart::Psu, selected_part, hover_pos, clicked_pos, p.card, p.rule_strong, p, &mut inter, format!("MAGNETIC POWER · {:.0}W · ¥{:.2}/h", tp.total_watts, yen_per_h));
+    painter.text(psu_r.center(), Align2::CENTER_CENTER, format!("PWR {:.0}W · ¥{:.1}/h", tp.total_watts, yen_per_h), FontId::monospace(8.5), p.accent);
+
+    inter
+}
+
+/// 5. MacBook Pro — Bottom-case-removed aluminum unibody (dual blowers + heatpipe + 6-cell battery + speakers)
+#[allow(clippy::too_many_arguments)]
+fn draw_macbook_pro(
+    painter: &egui::Painter,
+    area: Rect,
+    snap: &MonitorSnapshot,
+    yen_per_kwh: f32,
+    anim_time: f64,
+    selected_part: Option<ChassisPart>,
+    hover_pos: Option<Pos2>,
+    clicked_pos: Option<Pos2>,
+    ja: bool,
+    p: &Palette,
+) -> ChassisInteraction {
+    let mut inter = ChassisInteraction::default();
+    let tp = &snap.thermal_power;
+    let gpu = &snap.gpu;
+    let yen_per_h = (tp.total_watts / 1000.0) * yen_per_kwh;
+
+    draw_mac_header(
+        painter,
+        area,
+        snap,
+        if ja { "MACBOOK PRO — 底面カバー開放 内部レイアウト" } else { "MACBOOK PRO — BOTTOM-OFF INTERNAL CUTAWAY" },
+        yen_per_kwh,
+        p,
+    );
+
+    let aspect = 1.46_f32;
+    let max_w = area.width() - 16.0;
+    let max_h = area.height() - 28.0;
+    let (w, h) = if max_w / max_h > aspect { (max_h * aspect, max_h) } else { (max_w, max_w / aspect) };
+    let deck = Rect::from_center_size(
+        Pos2::new(area.center().x, area.min.y + 20.0 + (area.height() - 20.0) * 0.5),
+        Vec2::new(w, h),
+    );
+
+    painter.rect(deck, Rounding::same(16.0), p.surface, Stroke::new(2.2_f32, p.rule_strong));
+    let inner = deck.shrink(10.0);
+    painter.rect(inner, Rounding::same(10.0), p.well, Stroke::new(1.0_f32, p.hairline));
+
+    let cpu_col = thermal_color(tp.cpu_temp_c, p);
+    let gpu_temp = gpu.temp_c.unwrap_or(tp.cpu_temp_c);
+    let gpu_col = thermal_color(gpu_temp, p);
+
+    let top_h = inner.height() * 0.48;
+    let top_zone = Rect::from_min_size(inner.min, Vec2::new(inner.width(), top_h));
+
+    // Dual centrifugal fans flanking central SoC logic board
+    let fan_w = (top_zone.width() * 0.17).clamp(46.0, 84.0);
+    let lfan = Rect::from_min_size(Pos2::new(top_zone.min.x + 6.0, top_zone.min.y + 6.0), Vec2::new(fan_w, top_zone.height() - 12.0));
+    let rfan = Rect::from_min_size(Pos2::new(top_zone.max.x - 6.0 - fan_w, top_zone.min.y + 6.0), Vec2::new(fan_w, top_zone.height() - 12.0));
+    draw_part_box(painter, lfan, ChassisPart::RearFan, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("LEFT FAN · {} RPM", tp.cpu_fan_rpm));
+    draw_part_box(painter, rfan, ChassisPart::FrontFans, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("RIGHT FAN · {} RPM", tp.case_fan_rpm));
+
+    let br = (fan_w * 0.36).min(lfan.height() * 0.34).clamp(12.0, 26.0);
+    let spd = (tp.cpu_fan_rpm as f64 / 240.0).clamp(1.2, 11.0);
+    draw_spinning_fan(painter, lfan.center(), br, (anim_time * spd) as f32, cpu_col, p);
+    draw_spinning_fan(painter, rfan.center(), br, -(anim_time * spd) as f32, gpu_col, p);
+
+    // Dual heatpipes
+    let py = top_zone.min.y + top_zone.height() * 0.32;
+    painter.line_segment([Pos2::new(lfan.max.x, py - 3.0), Pos2::new(rfan.min.x, py - 3.0)], Stroke::new(3.5_f32, with_alpha(p.warn, 150)));
+    painter.line_segment([Pos2::new(lfan.max.x, py + 3.0), Pos2::new(rfan.min.x, py + 3.0)], Stroke::new(3.5_f32, with_alpha(p.warn, 115)));
+
+    let mid_l = lfan.max.x + 8.0;
+    let mid_r = rfan.min.x - 8.0;
+    let mid_w = (mid_r - mid_l).max(120.0);
+    let half_w = (mid_w - 8.0) * 0.5;
+    let row1_h = (top_zone.height() - 20.0) * 0.58;
+    let row2_h = (top_zone.height() - 20.0) - row1_h;
+
+    let cpu_r = Rect::from_min_size(Pos2::new(mid_l, top_zone.min.y + 6.0), Vec2::new(half_w, row1_h));
+    let gpu_r = Rect::from_min_size(Pos2::new(cpu_r.max.x + 8.0, top_zone.min.y + 6.0), Vec2::new(half_w, row1_h));
+    let ram_r = Rect::from_min_size(Pos2::new(mid_l, cpu_r.max.y + 8.0), Vec2::new(half_w, row2_h));
+    let ssd_r = Rect::from_min_size(Pos2::new(ram_r.max.x + 8.0, gpu_r.max.y + 8.0), Vec2::new(half_w, row2_h));
+
+    draw_part_box(painter, cpu_r, ChassisPart::Cpu, selected_part, hover_pos, clicked_pos, with_alpha(cpu_col, 26), cpu_col, p, &mut inter, format!("CPU · {:.1}% · {:.0}°C · {:.0}W", snap.cpu_total_pct, tp.cpu_temp_c, tp.cpu_watts));
+    painter.text(Pos2::new(cpu_r.center().x, cpu_r.center().y - 8.0), Align2::CENTER_CENTER, format!("CPU {:.0}%", snap.cpu_total_pct), FontId::monospace(10.5), p.ink);
+    painter.text(Pos2::new(cpu_r.center().x, cpu_r.center().y + 8.0), Align2::CENTER_CENTER, format!("{:.0}°C · {:.0}W", tp.cpu_temp_c, tp.cpu_watts), FontId::monospace(8.5), cpu_col);
+
+    draw_part_box(painter, gpu_r, ChassisPart::Gpu, selected_part, hover_pos, clicked_pos, with_alpha(gpu_col, 26), gpu_col, p, &mut inter, format!("GPU · {:.1}% · {:.0} MB", gpu.util_pct, gpu.vram_used_mb));
+    painter.text(Pos2::new(gpu_r.center().x, gpu_r.center().y - 8.0), Align2::CENTER_CENTER, format!("GPU {:.0}%", gpu.util_pct), FontId::monospace(10.5), p.ink);
+    painter.text(Pos2::new(gpu_r.center().x, gpu_r.center().y + 8.0), Align2::CENTER_CENTER, format!("{:.0} MB", gpu.vram_used_mb), FontId::monospace(8.5), gpu_col);
+
+    draw_part_box(painter, ram_r, ChassisPart::Ram, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("UNIFIED RAM · {:.1}/{:.0} GB", snap.ram_used_gb, snap.ram_total_gb));
+    painter.text(ram_r.center(), Align2::CENTER_CENTER, format!("RAM {:.1}/{:.0} GB", snap.ram_used_gb, snap.ram_total_gb), FontId::monospace(8.5), p.ink);
+
+    let disk_rate = snap.disk_read_kbs + snap.disk_write_kbs;
+    draw_part_box(painter, ssd_r, ChassisPart::Storage, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("APPLE SSD · {}", format_rate_kbs(disk_rate)));
+    painter.text(ssd_r.center(), Align2::CENTER_CENTER, format!("SSD {}", format_rate_kbs(disk_rate)), FontId::monospace(8.5), p.ink);
+
+    // Lower 52%: Speaker chambers left/right + 6-cell segmented Li-Po Battery array
+    let spk_w = (inner.width() * 0.11).clamp(24.0, 44.0);
+    let bot_top = top_zone.max.y + 6.0;
+    let bot_h = (inner.max.y - bot_top - 6.0).max(52.0);
+    let lspk = Rect::from_min_size(Pos2::new(inner.min.x + 6.0, bot_top), Vec2::new(spk_w, bot_h));
+    let rspk = Rect::from_min_size(Pos2::new(inner.max.x - 6.0 - spk_w, bot_top), Vec2::new(spk_w, bot_h));
+    painter.rect(lspk, Rounding::same(4.0), p.card, Stroke::new(0.8_f32, p.hairline));
+    painter.rect(rspk, Rounding::same(4.0), p.card, Stroke::new(0.8_f32, p.hairline));
+    painter.text(lspk.center(), Align2::CENTER_CENTER, "SPK", FontId::monospace(7.5), p.ink_dim);
+    painter.text(rspk.center(), Align2::CENTER_CENTER, "SPK", FontId::monospace(7.5), p.ink_dim);
+
+    let bat_zone = Rect::from_min_max(
+        Pos2::new(lspk.max.x + 8.0, bot_top),
+        Pos2::new(rspk.min.x - 8.0, inner.max.y - 6.0),
+    );
+    let bat_label = match tp.battery_pct {
+        Some(pct) => format!("6-CELL LI-PO BATTERY {:.0}% ({}) · {:.0}W · ¥{:.2}/h", pct, if tp.battery_charging { "MagSafe AC" } else { "BAT" }, tp.total_watts, yen_per_h),
+        None => format!("6-CELL LI-PO BATTERY · {:.0}W · ¥{:.2}/h", tp.total_watts, yen_per_h),
+    };
+    draw_part_box(painter, bat_zone, ChassisPart::Battery, selected_part, hover_pos, clicked_pos, p.card, p.rule_strong, p, &mut inter, bat_label.clone());
+    let cells = bat_zone.shrink2(Vec2::new(10.0, 12.0));
+    let cw = (cells.width() - 25.0) / 6.0;
+    let fill_frac = tp.battery_pct.unwrap_or(100.0) / 100.0;
+    for i in 0..6 {
+        let cr = Rect::from_min_size(
+            Pos2::new(cells.min.x + i as f32 * (cw + 5.0), cells.min.y + 12.0),
+            Vec2::new(cw, (cells.height() - 14.0).max(16.0)),
+        );
+        let cf = ((fill_frac * 6.0) - i as f32).clamp(0.0, 1.0);
+        painter.rect(cr, Rounding::same(3.0), p.well, Stroke::new(0.8_f32, p.hairline));
+        painter.rect_filled(
+            Rect::from_min_size(cr.min + Vec2::splat(1.0), Vec2::new((cr.width() - 2.0) * cf, cr.height() - 2.0)),
+            Rounding::same(2.0),
+            with_alpha(p.accent, 65),
+        );
+    }
+    painter.text(Pos2::new(bat_zone.center().x, bat_zone.min.y + 12.0), Align2::CENTER_CENTER, bat_label, FontId::monospace(8.5), p.ink);
+
+    inter
+}
+
+/// 6. MacBook Air — Ultra-thin fanless unibody cutaway (passive aluminum/graphite heat spreader + 4-cell battery)
+#[allow(clippy::too_many_arguments)]
+fn draw_macbook_air(
+    painter: &egui::Painter,
+    area: Rect,
+    snap: &MonitorSnapshot,
+    yen_per_kwh: f32,
+    anim_time: f64,
+    selected_part: Option<ChassisPart>,
+    hover_pos: Option<Pos2>,
+    clicked_pos: Option<Pos2>,
+    ja: bool,
+    p: &Palette,
+) -> ChassisInteraction {
+    let mut inter = ChassisInteraction::default();
+    let tp = &snap.thermal_power;
+    let gpu = &snap.gpu;
+    let yen_per_h = (tp.total_watts / 1000.0) * yen_per_kwh;
+
+    draw_mac_header(
+        painter,
+        area,
+        snap,
+        if ja { "MACBOOK AIR — ファンレス底面開放 内部レイアウト" } else { "MACBOOK AIR — FANLESS INTERNAL CUTAWAY" },
+        yen_per_kwh,
+        p,
+    );
+
+    let aspect = 1.48_f32;
+    let max_w = area.width() - 16.0;
+    let max_h = area.height() - 28.0;
+    let (w, h) = if max_w / max_h > aspect { (max_h * aspect, max_h) } else { (max_w, max_w / aspect) };
+    let deck = Rect::from_center_size(
+        Pos2::new(area.center().x, area.min.y + 20.0 + (area.height() - 20.0) * 0.5),
+        Vec2::new(w, h),
+    );
+
+    painter.rect(deck, Rounding::same(16.0), p.surface, Stroke::new(2.0_f32, p.rule_strong));
+    let inner = deck.shrink(10.0);
+    painter.rect(inner, Rounding::same(10.0), p.well, Stroke::new(1.0_f32, p.hairline));
+
+    let cpu_col = thermal_color(tp.cpu_temp_c, p);
+    let gpu_temp = gpu.temp_c.unwrap_or(tp.cpu_temp_c);
+    let gpu_col = thermal_color(gpu_temp, p);
+
+    // Top 42%: Compact logic board + Passive Graphite Heat Spreader (NO FANS!)
+    let top_h = inner.height() * 0.42;
+    let lb = Rect::from_min_size(Pos2::new(inner.min.x + 8.0, inner.min.y + 6.0), Vec2::new(inner.width() - 16.0, top_h));
+    draw_part_box(painter, lb, ChassisPart::Motherboard, selected_part, hover_pos, clicked_pos, with_alpha(p.surface, 230), p.hairline, p, &mut inter, format!("COMPACT LOGIC BOARD · FANLESS PASSIVE COOLING"));
+
+    // Passive heat spreader badge on left
+    let spread_w = (lb.width() * 0.22).clamp(64.0, 118.0);
+    let spread_r = Rect::from_min_size(Pos2::new(lb.min.x + 8.0, lb.min.y + 8.0), Vec2::new(spread_w, lb.height() - 16.0));
+    draw_part_box(painter, spread_r, ChassisPart::RearFan, selected_part, hover_pos, clicked_pos, with_alpha(cpu_col, 18), p.hairline, p, &mut inter, format!("PASSIVE HEAT SPREADER · FANLESS (0 dB) · {:.0}°C", tp.cpu_temp_c));
+    let pulse = ((anim_time * 1.6).sin() * 0.5 + 0.5) as f32;
+    painter.circle_stroke(spread_r.center(), 10.0 + pulse * 10.0, Stroke::new(1.0_f32, with_alpha(cpu_col, 120)));
+    painter.text(Pos2::new(spread_r.center().x, spread_r.center().y - 8.0), Align2::CENTER_CENTER, if ja { "ファンレス" } else { "FANLESS" }, FontId::monospace(9.5), p.ink);
+    painter.text(Pos2::new(spread_r.center().x, spread_r.center().y + 8.0), Align2::CENTER_CENTER, "0 RPM · 0 dB", FontId::monospace(8.0), cpu_col);
+
+    // Center-right: M-series CPU + GPU + Unified RAM + SSD
+    let rest_l = spread_r.max.x + 8.0;
+    let rest_w = (lb.max.x - 8.0 - rest_l).max(120.0);
+    let cw = (rest_w - 8.0) * 0.5;
+    let r1h = (lb.height() - 22.0) * 0.58;
+    let r2h = (lb.height() - 22.0) - r1h;
+
+    let cpu_r = Rect::from_min_size(Pos2::new(rest_l, lb.min.y + 8.0), Vec2::new(cw, r1h));
+    let gpu_r = Rect::from_min_size(Pos2::new(cpu_r.max.x + 8.0, lb.min.y + 8.0), Vec2::new(cw, r1h));
+    let ram_r = Rect::from_min_size(Pos2::new(rest_l, cpu_r.max.y + 6.0), Vec2::new(cw, r2h));
+    let ssd_r = Rect::from_min_size(Pos2::new(ram_r.max.x + 8.0, gpu_r.max.y + 6.0), Vec2::new(cw, r2h));
+
+    draw_part_box(painter, cpu_r, ChassisPart::Cpu, selected_part, hover_pos, clicked_pos, with_alpha(cpu_col, 26), cpu_col, p, &mut inter, format!("APPLE SILICON CPU · {:.1}% · {:.0}°C · {:.0}W", snap.cpu_total_pct, tp.cpu_temp_c, tp.cpu_watts));
+    painter.text(Pos2::new(cpu_r.center().x, cpu_r.center().y - 7.0), Align2::CENTER_CENTER, format!("CPU {:.0}%", snap.cpu_total_pct), FontId::monospace(10.5), p.ink);
+    painter.text(Pos2::new(cpu_r.center().x, cpu_r.center().y + 8.0), Align2::CENTER_CENTER, format!("{:.0}°C · {:.0}W", tp.cpu_temp_c, tp.cpu_watts), FontId::monospace(8.5), cpu_col);
+
+    draw_part_box(painter, gpu_r, ChassisPart::Gpu, selected_part, hover_pos, clicked_pos, with_alpha(gpu_col, 26), gpu_col, p, &mut inter, format!("APPLE SILICON GPU · {:.1}% · {:.0} MB", gpu.util_pct, gpu.vram_used_mb));
+    painter.text(Pos2::new(gpu_r.center().x, gpu_r.center().y - 7.0), Align2::CENTER_CENTER, format!("GPU {:.0}%", gpu.util_pct), FontId::monospace(10.5), p.ink);
+    painter.text(Pos2::new(gpu_r.center().x, gpu_r.center().y + 8.0), Align2::CENTER_CENTER, format!("{:.0} MB", gpu.vram_used_mb), FontId::monospace(8.5), gpu_col);
+
+    draw_part_box(painter, ram_r, ChassisPart::Ram, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("UNIFIED RAM · {:.1}/{:.0} GB", snap.ram_used_gb, snap.ram_total_gb));
+    painter.text(ram_r.center(), Align2::CENTER_CENTER, format!("RAM {:.1}/{:.0} GB", snap.ram_used_gb, snap.ram_total_gb), FontId::monospace(8.5), p.ink);
+
+    let disk_rate = snap.disk_read_kbs + snap.disk_write_kbs;
+    draw_part_box(painter, ssd_r, ChassisPart::Storage, selected_part, hover_pos, clicked_pos, p.card, p.hairline, p, &mut inter, format!("APPLE SSD · {}", format_rate_kbs(disk_rate)));
+    painter.text(ssd_r.center(), Align2::CENTER_CENTER, format!("SSD {}", format_rate_kbs(disk_rate)), FontId::monospace(8.5), p.ink);
+
+    // Lower 56%: Wide 4-cell Li-Po Battery occupying the majority of the chassis
+    let bat_zone = Rect::from_min_max(
+        Pos2::new(inner.min.x + 8.0, lb.max.y + 8.0),
+        Pos2::new(inner.max.x - 8.0, inner.max.y - 6.0),
+    );
+    let bat_label = match tp.battery_pct {
+        Some(pct) => format!("4-CELL LI-PO BATTERY {:.0}% ({}) · {:.0}W · ¥{:.2}/h", pct, if tp.battery_charging { "MagSafe AC" } else { "BAT" }, tp.total_watts, yen_per_h),
+        None => format!("4-CELL LI-PO BATTERY · {:.0}W · ¥{:.2}/h", tp.total_watts, yen_per_h),
+    };
+    draw_part_box(painter, bat_zone, ChassisPart::Battery, selected_part, hover_pos, clicked_pos, p.card, p.rule_strong, p, &mut inter, bat_label.clone());
+    let cells = bat_zone.shrink2(Vec2::new(12.0, 14.0));
+    let cw4 = (cells.width() - 18.0) / 4.0;
+    let fill_frac = tp.battery_pct.unwrap_or(100.0) / 100.0;
+    for i in 0..4 {
+        let cr = Rect::from_min_size(
+            Pos2::new(cells.min.x + i as f32 * (cw4 + 6.0), cells.min.y + 12.0),
+            Vec2::new(cw4, (cells.height() - 14.0).max(18.0)),
+        );
+        let cf = ((fill_frac * 4.0) - i as f32).clamp(0.0, 1.0);
+        painter.rect(cr, Rounding::same(4.0), p.well, Stroke::new(0.8_f32, p.hairline));
+        painter.rect_filled(
+            Rect::from_min_size(cr.min + Vec2::splat(1.0), Vec2::new((cr.width() - 2.0) * cf, cr.height() - 2.0)),
+            Rounding::same(3.0),
+            with_alpha(p.accent, 65),
+        );
+    }
+    painter.text(Pos2::new(bat_zone.center().x, bat_zone.min.y + 12.0), Align2::CENTER_CENTER, bat_label, FontId::monospace(8.5), p.ink);
 
     inter
 }

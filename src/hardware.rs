@@ -1,9 +1,153 @@
+use crate::store::ChassisFormFactor;
 use serde::Serialize;
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use std::sync::OnceLock;
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone)]
+pub struct MachineProfile {
+    pub form_factor: ChassisFormFactor,
+    pub model_label: String,
+    #[allow(dead_code)]
+    pub is_apple_silicon: bool,
+    pub is_fanless: bool,
+}
+
+/// Maps macOS `hw.model` (e.g. `Mac15,6`, `MacBookPro18,3`, `Macmini9,1`, `iMac21,1`)
+/// and optional `system_profiler` marketing name (e.g. `MacBook Pro`, `Mac Studio`)
+/// to the matching `ChassisFormFactor`. Works for both Intel and Apple Silicon Macs.
+#[allow(dead_code)]
+pub fn classify_mac_model(hw_model: &str, marketing_name: &str) -> ChassisFormFactor {
+    let mkt = marketing_name.to_lowercase();
+    if mkt.contains("mac studio") {
+        return ChassisFormFactor::MacStudio;
+    }
+    if mkt.contains("mac mini") {
+        return ChassisFormFactor::MacMini;
+    }
+    if mkt.contains("mac pro") {
+        return ChassisFormFactor::MacPro;
+    }
+    if mkt.contains("imac") {
+        return ChassisFormFactor::IMac;
+    }
+    if mkt.contains("macbook air") {
+        return ChassisFormFactor::MacBookAir;
+    }
+    if mkt.contains("macbook pro") || mkt.contains("macbook") {
+        return ChassisFormFactor::MacBookPro;
+    }
+
+    let id = hw_model.trim();
+    let id_low = id.to_lowercase();
+    if id_low.starts_with("macmini") {
+        return ChassisFormFactor::MacMini;
+    }
+    if id_low.starts_with("macpro") {
+        return ChassisFormFactor::MacPro;
+    }
+    if id_low.starts_with("imac") {
+        return ChassisFormFactor::IMac;
+    }
+    if id_low.starts_with("macbookair") {
+        return ChassisFormFactor::MacBookAir;
+    }
+    if id_low.starts_with("macbookpro") || id_low.starts_with("macbook") {
+        return ChassisFormFactor::MacBookPro;
+    }
+
+    // Apple Silicon unified `MacXX,Y` identifiers (M1 Ultra / M2 / M3 / M4 families)
+    match id {
+        "Mac13,1" | "Mac13,2" | "Mac14,13" | "Mac14,14" | "Mac15,14" | "Mac16,9" => {
+            ChassisFormFactor::MacStudio
+        }
+        "Mac14,3" | "Mac14,12" | "Mac16,10" | "Mac16,11" => ChassisFormFactor::MacMini,
+        "Mac14,8" => ChassisFormFactor::MacPro,
+        "Mac15,4" | "Mac15,5" | "Mac16,2" | "Mac16,3" => ChassisFormFactor::IMac,
+        "Mac14,2" | "Mac14,15" | "Mac15,12" | "Mac15,13" | "Mac16,12" | "Mac16,13" => {
+            ChassisFormFactor::MacBookAir
+        }
+        "Mac14,5" | "Mac14,6" | "Mac14,7" | "Mac14,9" | "Mac14,10" | "Mac15,3" | "Mac15,6"
+        | "Mac15,7" | "Mac15,8" | "Mac15,9" | "Mac15,10" | "Mac15,11" | "Mac16,1" | "Mac16,5"
+        | "Mac16,6" | "Mac16,7" | "Mac16,8" => ChassisFormFactor::MacBookPro,
+        _ => ChassisFormFactor::MacBookPro,
+    }
+}
+
+pub fn detect_machine_profile() -> &'static MachineProfile {
+    static PROFILE: OnceLock<MachineProfile> = OnceLock::new();
+    PROFILE.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            let hw_model = Command::new("sysctl")
+                .args(["-n", "hw.model"])
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+
+            let mut model_name = String::new();
+            let mut chip_name = String::new();
+            if let Ok(out) = Command::new("system_profiler")
+                .args(["SPHardwareDataType"])
+                .output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let l = line.trim();
+                    if let Some(v) = l.strip_prefix("Model Name:") {
+                        model_name = v.trim().to_string();
+                    } else if let Some(v) = l.strip_prefix("Chip:") {
+                        chip_name = v.trim().to_string();
+                    } else if chip_name.is_empty() {
+                        if let Some(v) = l.strip_prefix("Processor Name:") {
+                            chip_name = v.trim().to_string();
+                        }
+                    }
+                }
+            }
+
+            let form_factor = classify_mac_model(&hw_model, &model_name);
+            let is_apple_silicon =
+                cfg!(target_arch = "aarch64") || chip_name.contains("Apple M");
+            let is_fanless = form_factor == ChassisFormFactor::MacBookAir && is_apple_silicon;
+
+            let model_label = match (model_name.is_empty(), hw_model.is_empty(), chip_name.is_empty()) {
+                (false, false, false) => format!("{} ({} · {})", model_name, hw_model, chip_name),
+                (false, false, true) => format!("{} ({})", model_name, hw_model),
+                (false, true, _) => model_name,
+                (true, false, _) => hw_model,
+                _ => form_factor.label(false).to_string(),
+            };
+
+            MachineProfile {
+                form_factor,
+                model_label,
+                is_apple_silicon,
+                is_fanless,
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            MachineProfile {
+                form_factor: ChassisFormFactor::DesktopAtx,
+                model_label: String::new(),
+                is_apple_silicon: false,
+                is_fanless: false,
+            }
+        }
+    })
+}
+
+pub fn detect_default_chassis_form() -> ChassisFormFactor {
+    detect_machine_profile().form_factor
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -334,6 +478,66 @@ mod win_pdh {
 
 pub use win_pdh::PdhGpuCollector;
 
+#[cfg(not(windows))]
+mod win_pdh {
+    use super::PdhGpuSample;
+    use std::process::Command;
+
+    pub struct PdhGpuCollector;
+
+    impl PdhGpuCollector {
+        pub fn new() -> Option<Self> {
+            Some(Self)
+        }
+
+        pub fn sample(&mut self) -> PdhGpuSample {
+            #[cfg(target_os = "macos")]
+            {
+                let mut sample = PdhGpuSample::default();
+                if let Ok(out) = Command::new("ioreg")
+                    .args(["-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"])
+                    .output()
+                {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    if let Some(v) = extract_ioreg_number(&text, "\"Device Utilization %\"=") {
+                        sample.total_gpu_pct = (v as f32).clamp(0.0, 100.0);
+                    }
+                    if let Some(v) = extract_ioreg_number(&text, "\"Renderer Utilization %\"=") {
+                        sample.engine_3d_pct = (v as f32).clamp(0.0, 100.0);
+                    } else {
+                        sample.engine_3d_pct = sample.total_gpu_pct;
+                    }
+                    if let Some(v) = extract_ioreg_number(&text, "\"Tiler Utilization %\"=") {
+                        sample.engine_copy_pct = (v as f32).clamp(0.0, 100.0);
+                    }
+                    if let Some(bytes) = extract_ioreg_number(&text, "\"In use system memory\"=")
+                        .or_else(|| extract_ioreg_number(&text, "\"vramUsedBytes\"="))
+                    {
+                        sample.total_vram_mb = bytes as f64 / (1024.0 * 1024.0);
+                    }
+                }
+                return sample;
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                PdhGpuSample::default()
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn extract_ioreg_number(text: &str, key: &str) -> Option<u64> {
+        let idx = text.find(key)?;
+        let rest = &text[idx + key.len()..];
+        let digits: String = rest
+            .chars()
+            .skip_while(|c| c.is_whitespace())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        digits.parse::<u64>().ok()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExternalSensorDump {
     pub lhm_connected: bool,
@@ -348,8 +552,11 @@ pub struct ExternalSensorDump {
 /// Polls LibreHardwareMonitor/OpenHardwareMonitor WMI (if running), ACPI thermal zones,
 /// NVMe/SSD StorageReliabilityCounter temperatures, and Laptop Battery in one hidden PowerShell call.
 /// Called at a low cadence (~5s) on a background thread so UI/CPU impact stays near zero.
+#[cfg(windows)]
 pub fn query_external_sensors() -> ExternalSensorDump {
     let ps = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'SilentlyContinue'
 $lhmFound = $false
 foreach ($ns in @('root\LibreHardwareMonitor', 'root\OpenHardwareMonitor')) {
@@ -500,6 +707,7 @@ if ($bat) {
     dump
 }
 
+#[cfg(windows)]
 fn classify_sensor_zone(parent: &str, name: &str) -> SensorZone {
     let s = format!("{} {}", parent, name.to_lowercase());
     if s.contains("gpu") || s.contains("nvidia") || s.contains("radeon") {
@@ -517,6 +725,104 @@ fn classify_sensor_zone(parent: &str, name: &str) -> SensorZone {
     } else {
         SensorZone::Motherboard
     }
+}
+
+#[cfg(not(windows))]
+pub fn query_external_sensors() -> ExternalSensorDump {
+    let mut dump = ExternalSensorDump::default();
+    #[cfg(target_os = "macos")]
+    {
+        // 1. AppleSmartBattery: battery %, charging, battery temp (°C), live power draw (W)
+        if let Ok(out) = Command::new("ioreg")
+            .args(["-r", "-c", "AppleSmartBattery"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut max_cap: Option<f64> = None;
+            let mut cur_cap: Option<f64> = None;
+            let mut voltage_mv: Option<f64> = None;
+            let mut amperage_ma: Option<f64> = None;
+            for line in text.lines() {
+                let l = line.trim();
+                if let Some(v) = l.strip_prefix("\"CurrentCapacity\" =") {
+                    cur_cap = v.trim().parse::<f64>().ok();
+                } else if let Some(v) = l.strip_prefix("\"MaxCapacity\" =") {
+                    max_cap = v.trim().parse::<f64>().ok();
+                } else if let Some(v) = l.strip_prefix("\"IsCharging\" =") {
+                    dump.battery_charging = v.trim().eq_ignore_ascii_case("yes");
+                } else if let Some(v) = l.strip_prefix("\"Temperature\" =") {
+                    if let Ok(raw) = v.trim().parse::<f32>() {
+                        let c = if raw > 200.0 { raw / 100.0 } else { raw };
+                        if c > 5.0 && c < 95.0 {
+                            dump.temps.push(TempReading {
+                                label: "Battery Pack".into(),
+                                zone: SensorZone::Battery,
+                                temp_c: c,
+                                measured: true,
+                            });
+                        }
+                    }
+                } else if let Some(v) = l.strip_prefix("\"Voltage\" =") {
+                    voltage_mv = v.trim().parse::<f64>().ok();
+                } else if let Some(v) = l.strip_prefix("\"InstantAmperage\" =") {
+                    amperage_ma = v.trim().parse::<i64>().ok().map(|x| x.unsigned_abs() as f64);
+                }
+            }
+            if let (Some(cur), Some(max)) = (cur_cap, max_cap) {
+                if max > 0.0 {
+                    dump.battery_pct = Some(((cur / max) * 100.0).clamp(0.0, 100.0) as f32);
+                }
+            }
+            if let (Some(v), Some(a)) = (voltage_mv, amperage_ma) {
+                let watts = (v * a / 1_000_000.0) as f32;
+                if watts > 1.0 && watts < 250.0 {
+                    dump.cpu_power_w = Some((watts * 0.55).max(1.5));
+                }
+            }
+        }
+
+        // 2. Fallback battery check via pmset -g batt
+        if dump.battery_pct.is_none() {
+            if let Ok(out) = Command::new("pmset").args(["-g", "batt"]).output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if let Some(idx) = line.find('%') {
+                        let before = &line[..idx];
+                        let digits: String = before
+                            .chars()
+                            .rev()
+                            .take_while(|c| c.is_ascii_digit())
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect();
+                        if let Ok(pct) = digits.parse::<f32>() {
+                            dump.battery_pct = Some(pct.clamp(0.0, 100.0));
+                            dump.battery_charging = line.contains("charging") && !line.contains("discharging");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Intel Mac CPU thermal level (0..100) -> rough measured thermal state
+        if let Ok(out) = Command::new("sysctl")
+            .args(["-n", "machdep.xcpm.cpu_thermal_level"])
+            .output()
+        {
+            if let Ok(lvl) = String::from_utf8_lossy(&out.stdout).trim().parse::<f32>() {
+                let est_c = (44.0 + lvl * 0.52).clamp(38.0, 102.0);
+                dump.temps.push(TempReading {
+                    label: "CPU Thermal Zone".into(),
+                    zone: SensorZone::Cpu,
+                    temp_c: est_c,
+                    measured: true,
+                });
+            }
+        }
+    }
+    dump
 }
 
 /// Builds unified ThermalPowerMetrics combining real measured sensors (`nvidia-smi` + LHM/ACPI/SSD)
@@ -621,22 +927,34 @@ pub fn build_thermal_power(
         }
     }
 
+    let profile = detect_machine_profile();
     let measured_cpu_fan = fans
         .iter()
         .find(|f| f.zone == SensorZone::Cpu)
         .and_then(|f| f.rpm);
-    let (cpu_fan_rpm, cpu_fan_measured) = match measured_cpu_fan {
-        Some(r) => (r, true),
-        None => {
-            let est = (750.0 + ((cpu_temp_c - 35.0).max(0.0) * 32.0)).clamp(650.0, 2600.0) as u32;
-            fans.push(FanReading {
-                label: "CPU Cooler Fan".into(),
-                zone: SensorZone::Cpu,
-                rpm: Some(est),
-                pct: Some(((est as f32 / 2400.0) * 100.0).clamp(20.0, 100.0)),
-                measured: false,
-            });
-            (est, false)
+    let (cpu_fan_rpm, cpu_fan_measured) = if profile.is_fanless {
+        fans.push(FanReading {
+            label: "Fanless Passive Cooling".into(),
+            zone: SensorZone::Cpu,
+            rpm: Some(0),
+            pct: Some(0.0),
+            measured: true,
+        });
+        (0, true)
+    } else {
+        match measured_cpu_fan {
+            Some(r) => (r, true),
+            None => {
+                let est = (750.0 + ((cpu_temp_c - 35.0).max(0.0) * 32.0)).clamp(650.0, 2600.0) as u32;
+                fans.push(FanReading {
+                    label: "CPU Cooler Fan".into(),
+                    zone: SensorZone::Cpu,
+                    rpm: Some(est),
+                    pct: Some(((est as f32 / 2400.0) * 100.0).clamp(20.0, 100.0)),
+                    measured: false,
+                });
+                (est, false)
+            }
         }
     };
 
@@ -644,19 +962,23 @@ pub fn build_thermal_power(
         .iter()
         .find(|f| f.zone == SensorZone::Case || f.zone == SensorZone::Motherboard)
         .and_then(|f| f.rpm);
-    let (case_fan_rpm, case_fan_measured) = match measured_case_fan {
-        Some(r) => (r, true),
-        None => {
-            let load = (cpu_pct.max(gpu_util_pct)) / 100.0;
-            let est = (680.0 + load * 920.0) as u32;
-            fans.push(FanReading {
-                label: "Case Intake / Exhaust".into(),
-                zone: SensorZone::Case,
-                rpm: Some(est),
-                pct: Some(((est as f32 / 1800.0) * 100.0).clamp(25.0, 100.0)),
-                measured: false,
-            });
-            (est, false)
+    let (case_fan_rpm, case_fan_measured) = if profile.is_fanless {
+        (0, true)
+    } else {
+        match measured_case_fan {
+            Some(r) => (r, true),
+            None => {
+                let load = (cpu_pct.max(gpu_util_pct)) / 100.0;
+                let est = (680.0 + load * 920.0) as u32;
+                fans.push(FanReading {
+                    label: "Case Intake / Exhaust".into(),
+                    zone: SensorZone::Case,
+                    rpm: Some(est),
+                    pct: Some(((est as f32 / 1800.0) * 100.0).clamp(25.0, 100.0)),
+                    measured: false,
+                });
+                (est, false)
+            }
         }
     };
 
@@ -714,6 +1036,25 @@ pub fn build_thermal_power(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_classify_mac_models() {
+        assert_eq!(classify_mac_model("Macmini9,1", ""), ChassisFormFactor::MacMini);
+        assert_eq!(classify_mac_model("Mac16,10", ""), ChassisFormFactor::MacMini);
+        assert_eq!(classify_mac_model("Mac13,1", ""), ChassisFormFactor::MacStudio);
+        assert_eq!(classify_mac_model("Mac14,14", ""), ChassisFormFactor::MacStudio);
+        assert_eq!(classify_mac_model("MacPro7,1", ""), ChassisFormFactor::MacPro);
+        assert_eq!(classify_mac_model("Mac14,8", ""), ChassisFormFactor::MacPro);
+        assert_eq!(classify_mac_model("iMac21,1", ""), ChassisFormFactor::IMac);
+        assert_eq!(classify_mac_model("Mac15,5", ""), ChassisFormFactor::IMac);
+        assert_eq!(classify_mac_model("MacBookAir10,1", ""), ChassisFormFactor::MacBookAir);
+        assert_eq!(classify_mac_model("Mac15,12", ""), ChassisFormFactor::MacBookAir);
+        assert_eq!(classify_mac_model("MacBookPro18,3", ""), ChassisFormFactor::MacBookPro);
+        assert_eq!(classify_mac_model("Mac15,6", ""), ChassisFormFactor::MacBookPro);
+        // Marketing name takes priority for future M5/M6 identifiers
+        assert_eq!(classify_mac_model("Mac18,9", "Mac Studio"), ChassisFormFactor::MacStudio);
+        assert_eq!(classify_mac_model("Mac19,1", "MacBook Air"), ChassisFormFactor::MacBookAir);
+    }
 
     #[test]
     fn test_build_thermal_power_estimates_and_wh() {

@@ -119,16 +119,27 @@ pub fn apply_fonts(ctx: &egui::Context, preset: FontPreset) {
         }
     }
 
-    // Modern Japanese font (M PLUS 1p -> Yu Gothic UI / Medium -> BIZ UDGothic)
+    // Modern Japanese font (Windows + macOS Hiragino / PingFang)
     let mut jp_candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        let user_fonts = PathBuf::from(local_app).join(r"Microsoft\Windows\Fonts");
-        jp_candidates.push(user_fonts.join("MPLUS1p-Medium.ttf"));
-        jp_candidates.push(user_fonts.join("MPLUS1p-Regular.ttf"));
+    #[cfg(target_os = "macos")]
+    {
+        jp_candidates.push(PathBuf::from("/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc"));
+        jp_candidates.push(PathBuf::from("/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc"));
+        jp_candidates.push(PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc"));
+        jp_candidates.push(PathBuf::from("/Library/Fonts/Osaka.ttf"));
+        jp_candidates.push(PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"));
     }
-    jp_candidates.push(PathBuf::from(r"C:\Windows\Fonts\YuGothM.ttc"));
-    jp_candidates.push(PathBuf::from(r"C:\Windows\Fonts\BIZ-UDGothicR.ttc"));
-    jp_candidates.push(PathBuf::from(r"C:\Windows\Fonts\meiryo.ttc"));
+    #[cfg(windows)]
+    {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let user_fonts = PathBuf::from(local_app).join(r"Microsoft\Windows\Fonts");
+            jp_candidates.push(user_fonts.join("MPLUS1p-Medium.ttf"));
+            jp_candidates.push(user_fonts.join("MPLUS1p-Regular.ttf"));
+        }
+        jp_candidates.push(PathBuf::from(r"C:\Windows\Fonts\YuGothM.ttc"));
+        jp_candidates.push(PathBuf::from(r"C:\Windows\Fonts\BIZ-UDGothicR.ttc"));
+        jp_candidates.push(PathBuf::from(r"C:\Windows\Fonts\meiryo.ttc"));
+    }
 
     let mut has_jp = false;
     for path in jp_candidates {
@@ -634,11 +645,16 @@ pub fn catalog_row(
         .inner_margin(Margin::symmetric(2.0, 5.5))
         .show(ui, |ui| {
             ui.set_width(w);
-            ui.horizontal(|ui| {
+            let key_w = 112.0_f32;
+            let val_w = (w - key_w - 10.0).max(60.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.allocate_ui_with_layout(
-                    Vec2::new(108.0, 18.0),
+                    Vec2::new(key_w, 18.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
+                        ui.set_min_width(key_w);
+                        ui.set_max_width(key_w);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(key)
@@ -653,9 +669,17 @@ pub fn catalog_row(
                         );
                     },
                 );
-                ui.add(
-                    egui::Label::new(RichText::new(value).monospace().size(11.0).color(p.ink))
-                        .wrap(),
+                ui.allocate_ui_with_layout(
+                    Vec2::new(val_w, 18.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_min_width(val_w);
+                        ui.set_max_width(val_w);
+                        ui.add(
+                            egui::Label::new(RichText::new(value).monospace().size(11.0).color(p.ink))
+                                .wrap(),
+                        );
+                    },
                 );
             });
         })

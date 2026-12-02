@@ -1,8 +1,8 @@
 [package]
 name = "taskscope"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
-description = "Lightweight high-functionality Rust Task Manager with Swiss Monochrome & Calm Windows 11 themes"
+description = "Lightweight high-functionality Rust Task Manager for Windows & macOS (Intel / Apple Silicon)"
 
 [dependencies]
 eframe = "0.29"

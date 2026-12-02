@@ -1,13 +1,17 @@
-use crate::monitor::{query_process_image_path, MonitorShared};
+#[cfg(windows)]
+use crate::monitor::query_process_image_path;
+use crate::monitor::MonitorShared;
 use chrono::{DateTime, Local};
 use eframe::egui;
 use std::collections::{HashMap, VecDeque};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_JITTER_HISTORY: usize = 120;
 const MAX_FREEZE_EVENTS: usize = 80;
@@ -427,6 +431,110 @@ mod win_freeze {
     }
 }
 
+#[cfg(not(windows))]
+mod win_freeze {
+    use super::ProcSample;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use sysinfo::{MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
+
+    static SYS_CELL: Mutex<Option<System>> = Mutex::new(None);
+
+    pub fn system_times() -> (u64, u64, u64) {
+        if let Ok(mut guard) = SYS_CELL.lock() {
+            let sys = guard.get_or_insert_with(|| System::new_all());
+            sys.refresh_cpu_usage();
+            let pct = sys.global_cpu_usage().clamp(0.0, 100.0) as u64;
+            let total = 10_000u64;
+            let active = pct * 100;
+            return (total.saturating_sub(active), active / 4, active - active / 4);
+        }
+        (10_000, 0, 0)
+    }
+
+    pub fn memory_pressure() -> (f32, u64) {
+        if let Ok(mut guard) = SYS_CELL.lock() {
+            let sys = guard.get_or_insert_with(|| {
+                System::new_with_specifics(
+                    RefreshKind::new().with_memory(MemoryRefreshKind::everything()),
+                )
+            });
+            sys.refresh_memory();
+            let total = sys.total_memory().max(1);
+            let avail = sys.available_memory();
+            let pct = ((total.saturating_sub(avail)) as f64 / total as f64 * 100.0) as f32;
+            return (pct.clamp(0.0, 100.0), avail / (1024 * 1024));
+        }
+        (0.0, 0)
+    }
+
+    pub fn probe_foreground(_self_pid: u32, _timeout_ms: u32) -> Option<(u32, String, String, bool, u32)> {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = std::process::Command::new("lsappinfo")
+                .args(["info", "-only", "name", "-only", "pid", "front"])
+                .output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut name = String::new();
+                let mut pid = 0u32;
+                for line in text.lines() {
+                    let l = line.trim();
+                    if let Some(rest) = l.strip_prefix("\"LSDisplayName\"=") {
+                        name = rest.trim_matches('"').to_string();
+                    } else if let Some(rest) = l.strip_prefix("\"pid\"=") {
+                        pid = rest.trim().parse::<u32>().unwrap_or(0);
+                    }
+                }
+                if pid > 0 && !name.is_empty() {
+                    return Some((pid, name.clone(), name, false, 0));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn sample_processes(path_cache: &mut HashMap<u32, String>) -> HashMap<u32, ProcSample> {
+        let mut out = HashMap::with_capacity(256);
+        if let Ok(mut guard) = SYS_CELL.lock() {
+            let sys = guard.get_or_insert_with(|| System::new_all());
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::new().with_cpu().with_memory().with_disk_usage(),
+            );
+            for (pid_obj, pr) in sys.processes() {
+                let pid = pid_obj.as_u32();
+                let name = pr.name().to_string_lossy().to_string();
+                let exe_path = path_cache
+                    .entry(pid)
+                    .or_insert_with(|| {
+                        pr.exe()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default()
+                    })
+                    .clone();
+                let du = pr.disk_usage();
+                let cpu_100ns = (pr.cpu_usage() as f64 * 100_000.0) as u64;
+                out.insert(
+                    pid,
+                    ProcSample {
+                        name,
+                        exe_path,
+                        user_100ns: cpu_100ns,
+                        kernel_100ns: 0,
+                        io_bytes: du.total_read_bytes + du.total_written_bytes,
+                        page_faults: 0,
+                        mem_bytes: pr.memory() as usize,
+                    },
+                );
+            }
+        }
+        path_cache.retain(|pid, _| out.contains_key(pid));
+        out
+    }
+}
+
 pub fn spawn_freeze_watcher(
     monitor_shared: Arc<Mutex<MonitorShared>>,
     repaint_ctx: egui::Context,
@@ -830,7 +938,7 @@ fn classify_freeze(
     )
 }
 
-/// Scans the last 24h of Windows System Event Log for classic micro-freeze hardware/driver events.
+/// Scans the last 24h of OS System Event Logs for classic micro-freeze hardware/driver events.
 pub fn scan_driver_event_logs(freeze_shared: Arc<Mutex<FreezeShared>>, repaint_ctx: egui::Context) {
     if let Ok(mut st) = freeze_shared.lock() {
         if st.driver_log_scanning {
@@ -841,7 +949,11 @@ pub fn scan_driver_event_logs(freeze_shared: Arc<Mutex<FreezeShared>>, repaint_c
     repaint_ctx.request_repaint();
 
     thread::spawn(move || {
-        let ps_script = r#"
+        #[cfg(windows)]
+        let results: Vec<DriverLogEntry> = {
+            let ps_script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $ids = @(4101, 129, 153, 51, 7, 14, 15, 37, 55, 2004, 17, 18, 19, 41, 6008)
 $since = (Get-Date).AddHours(-24)
 try {
@@ -856,32 +968,86 @@ try {
   }
 } catch {}
 "#;
-        let mut results: Vec<DriverLogEntry> = Vec::new();
-        if let Ok(out) = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                let parts: Vec<&str> = line.splitn(5, '|').collect();
-                if parts.len() < 5 {
-                    continue;
+            let mut res = Vec::new();
+            if let Ok(out) = Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let parts: Vec<&str> = line.splitn(5, '|').collect();
+                    if parts.len() < 5 {
+                        continue;
+                    }
+                    let event_id = parts[2].trim().parse::<u32>().unwrap_or(0);
+                    let provider = parts[1].trim().to_string();
+                    let (cat_ja, cat_en) = categorize_event_log(event_id, &provider);
+                    res.push(DriverLogEntry {
+                        timestamp: parts[0].trim().to_string(),
+                        provider,
+                        event_id,
+                        level: parts[3].trim().to_string(),
+                        category_ja: cat_ja.to_string(),
+                        category_en: cat_en.to_string(),
+                        message: parts[4].trim().to_string(),
+                    });
                 }
-                let event_id = parts[2].trim().parse::<u32>().unwrap_or(0);
-                let provider = parts[1].trim().to_string();
-                let (cat_ja, cat_en) = categorize_event_log(event_id, &provider);
-                results.push(DriverLogEntry {
-                    timestamp: parts[0].trim().to_string(),
-                    provider,
-                    event_id,
-                    level: parts[3].trim().to_string(),
-                    category_ja: cat_ja.to_string(),
-                    category_en: cat_en.to_string(),
-                    message: parts[4].trim().to_string(),
-                });
             }
-        }
+            res
+        };
+
+        #[cfg(target_os = "macos")]
+        let results: Vec<DriverLogEntry> = {
+            let mut res = Vec::new();
+            if let Ok(out) = Command::new("log")
+                .args([
+                    "show",
+                    "--last",
+                    "24h",
+                    "--style",
+                    "compact",
+                    "--predicate",
+                    "eventMessage CONTAINS[c] \"GPU\" OR eventMessage CONTAINS[c] \"thermal\" OR eventMessage CONTAINS[c] \"watchdog\" OR eventMessage CONTAINS[c] \"NVMe\" OR eventMessage CONTAINS[c] \"hang\"",
+                ])
+                .output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines().skip(1).rev().take(40) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let lower = trimmed.to_lowercase();
+                    let (cat_ja, cat_en) = if lower.contains("gpu") {
+                        ("GPU / Metal 関連", "GPU / Metal Event")
+                    } else if lower.contains("thermal") {
+                        ("サーマル / 温度制御", "Thermal Event")
+                    } else if lower.contains("nvme") {
+                        ("SSD / NVMe 関連", "NVMe / Storage Event")
+                    } else if lower.contains("watchdog") || lower.contains("hang") {
+                        ("ハング / Watchdog", "Hang / Watchdog")
+                    } else {
+                        ("macOS システムログ", "macOS System Log")
+                    };
+                    let ts: String = trimmed.chars().take(19).collect();
+                    let msg: String = trimmed.chars().skip(20).take(180).collect();
+                    res.push(DriverLogEntry {
+                        timestamp: ts,
+                        provider: "macOS Unified Log".into(),
+                        event_id: 0,
+                        level: "Log".into(),
+                        category_ja: cat_ja.into(),
+                        category_en: cat_en.into(),
+                        message: msg.trim().to_string(),
+                    });
+                }
+            }
+            res
+        };
+
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let results: Vec<DriverLogEntry> = Vec::new();
 
         if let Ok(mut st) = freeze_shared.lock() {
             st.driver_logs = results;
@@ -892,6 +1058,7 @@ try {
     });
 }
 
+#[cfg(windows)]
 fn categorize_event_log(id: u32, provider: &str) -> (&'static str, &'static str) {
     let p = provider.to_lowercase();
     match id {

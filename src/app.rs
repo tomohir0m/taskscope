@@ -2868,16 +2868,7 @@ impl TaskscopeApp {
                 if action_btn(ui, "JSON", false, p) {
                     self.export_json_snapshot();
                 }
-                if mode == PerfVizMode::Chassis {
-                    ui.add_space(6.0);
-                    for &ff in ChassisFormFactor::all().iter().rev() {
-                        if toggle_btn(ui, ff.label(ja), self.store.settings.chassis_form == ff, p) {
-                            self.store.settings.chassis_form = ff;
-                            self.selected_chassis_part = None;
-                            self.store.save();
-                        }
-                    }
-                } else if mode == PerfVizMode::ThermalsPower {
+                if mode == PerfVizMode::ThermalsPower {
                     ui.add_space(6.0);
                     for rate in [40.0_f32, 36.0, 31.0, 27.0] {
                         let active = (self.store.settings.electricity_yen_per_kwh - rate).abs() < 0.5;
@@ -2894,6 +2885,26 @@ impl TaskscopeApp {
                 }
             });
         });
+
+        if mode == PerfVizMode::Chassis {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                let detected = crate::hardware::detect_default_chassis_form();
+                if action_btn(ui, if ja { "自動判定" } else { "AUTO" }, false, p) {
+                    self.store.settings.chassis_form = detected;
+                    self.selected_chassis_part = None;
+                    self.store.save();
+                }
+                for &ff in ChassisFormFactor::all() {
+                    if toggle_btn(ui, ff.label(ja), self.store.settings.chassis_form == ff, p) {
+                        self.store.settings.chassis_form = ff;
+                        self.selected_chassis_part = None;
+                        self.store.save();
+                    }
+                }
+            });
+        }
 
         ui.add_space(8.0);
 
@@ -3035,6 +3046,9 @@ impl TaskscopeApp {
             ui.add_space(6.0);
             rule(ui, p);
 
+            if !snap.detected_model.is_empty() {
+                catalog_row(ui, if ja { "機種" } else { "MODEL" }, &snap.detected_model, false, p);
+            }
             catalog_row(ui, if ja { "プロセッサ" } else { "PROCESSOR" }, &snap.cpu_brand, false, p);
             catalog_row(
                 ui,
@@ -3821,7 +3835,7 @@ impl TaskscopeApp {
                 }
                 if action_btn(
                     ui,
-                    if ja { "今フリーズした！記録" } else { "MARK FREEZE NOW" },
+                    if ja { "フリーズをメモ" } else { "MARK FREEZE NOW" },
                     true,
                     p,
                 ) {
@@ -3927,7 +3941,7 @@ impl TaskscopeApp {
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     for &(ms, lja, len) in &[
-                        (300u64, "300ms 重度", "300ms"),
+                        (300u64, "300ms 低感度", "300ms"),
                         (150u64, "150ms 中", "150ms"),
                         (80u64, "80ms 標準", "80ms"),
                         (50u64, "50ms 高感度", "50ms"),
@@ -4043,9 +4057,9 @@ impl TaskscopeApp {
                             ui.add_space(16.0);
                             ui.label(
                                 RichText::new(if ja {
-                                    "現在フリーズは検出されていません。\n\n• 16ms 間隔で OS 遅延・UI 応答停止をバックグラウンド監視中です\n• 画面が一瞬固まったら自動で原因プロセス・I/O・メモリを記録します\n• 検出されない映像カクつきは右上の「今フリーズした！記録」を押してください"
+                                    "現在フリーズは検出されていません。"
                                 } else {
-                                    "No freezes detected yet.\n\n• Monitoring OS scheduler & foreground UI every 16ms\n• Automatically captures culprit processes, disk bursts & RAM pressure\n• Click 'MARK FREEZE NOW' right after any subtle hitch"
+                                    "No freezes detected yet."
                                 })
                                 .size(11.5)
                                 .color(p.ink_dim),
@@ -4145,16 +4159,6 @@ impl TaskscopeApp {
                                 "FORENSIC INSPECTOR",
                                 if ja { "原因の詳細分析" } else { "Forensic Details" },
                                 p,
-                            );
-                            ui.add_space(14.0);
-                            ui.label(
-                                RichText::new(if ja {
-                                    "フリーズが記録されると、その瞬間の CPU・カーネル負荷・ディスク I/O・ページフォルト・犯人候補プロセスと対処ヒントが表示されます。"
-                                } else {
-                                    "Select a captured freeze event to inspect CPU, kernel/DPC share, disk I/O bursts, page faults, and actionable remediation tips."
-                                })
-                                .size(11.5)
-                                .color(p.ink_dim),
                             );
                             return;
                         };
@@ -4320,11 +4324,15 @@ impl TaskscopeApp {
                 ui.horizontal(|ui| {
                     section_heading(
                         ui,
-                        "WINDOWS SYSTEM EVENT LOG (24H)",
-                        if ja {
-                            "ドライバ・ハードウェア関連イベントログ (過去24時間: GPU TDR / NVMe遅延 / CPU制限)"
+                        if cfg!(target_os = "macos") {
+                            "MACOS SYSTEM LOG (24H)"
                         } else {
-                            "Driver & Hardware Event Log (Last 24h: GPU TDR / NVMe / CPU Throttle)"
+                            "WINDOWS SYSTEM EVENT LOG (24H)"
+                        },
+                        if ja {
+                            "ドライバ・ハードウェア関連ログ (過去24時間)"
+                        } else {
+                            "Driver & Hardware System Log (Last 24h)"
                         },
                         p,
                     );
@@ -5475,7 +5483,12 @@ impl TaskscopeApp {
 
                         ui.add_space(14.0);
                         ui.horizontal(|ui| {
-                            for preset in ["powershell", "cmd", "notepad", "explorer"] {
+                            let presets: &[&str] = if cfg!(target_os = "macos") {
+                                &["open -a Terminal", "open -a Finder", "open -a Activity\\ Monitor", "open ~"]
+                            } else {
+                                &["powershell", "cmd", "notepad", "explorer"]
+                            };
+                            for &preset in presets {
                                 if action_btn(ui, preset, false, p) {
                                     self.run_cmd_input = preset.into();
                                 }
@@ -6740,9 +6753,9 @@ impl TaskscopeApp {
 
 fn section_heading(ui: &mut egui::Ui, mono_text: &str, fluent_text: &str, p: &Palette) {
     if p.is_fluent {
-        ui.label(RichText::new(fluent_text).size(12.5).strong().color(p.ink));
+        ui.label(RichText::new(fluent_text).size(13.5).strong().color(p.ink));
     } else {
-        ui.label(RichText::new(mono_text).monospace().size(9.5).color(p.ink_dim));
+        ui.label(RichText::new(mono_text).monospace().size(11.5).strong().color(p.ink));
     }
 }
 

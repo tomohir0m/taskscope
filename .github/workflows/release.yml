@@ -1,0 +1,122 @@
+name: Build & Release (Windows + macOS)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: taskscope-windows
+          path: target/release/taskscope.exe
+
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Run unit tests (Apple Silicon)
+        run: cargo test --target aarch64-apple-darwin
+      - name: Build Apple Silicon (aarch64)
+        run: cargo build --release --target aarch64-apple-darwin
+      - name: Build Intel Mac (x86_64)
+        run: cargo build --release --target x86_64-apple-darwin
+      - name: Package .app bundles (arm64, x86_64, universal)
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ "$VER" == "main" || -z "$VER" ]]; then
+            VER=$(grep '^version' Cargo.toml | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+          fi
+
+          make_app_zip() {
+            local label="$1"
+            local bin_path="$2"
+            local stage="dist/${label}"
+            local app="${stage}/TASKSCOPE.app"
+            rm -rf "${stage}"
+            mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Resources"
+            cp "${bin_path}" "${app}/Contents/MacOS/taskscope"
+            chmod +x "${app}/Contents/MacOS/taskscope"
+            sed 's/^          //' > "${app}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>TASKSCOPE</string>
+            <key>CFBundleDisplayName</key>
+            <string>TASKSCOPE</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.tomohir0m.taskscope</string>
+            <key>CFBundleVersion</key>
+            <string>${VER}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VER}</string>
+            <key>CFBundleExecutable</key>
+            <string>taskscope</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+            codesign --force --deep --sign - "${app}"
+            (cd "${stage}" && ditto -c -k --sequesterRsrc --keepParent "TASKSCOPE.app" "../../taskscope-macos-${label}.zip")
+          }
+
+          mkdir -p dist
+          lipo -create \
+            target/aarch64-apple-darwin/release/taskscope \
+            target/x86_64-apple-darwin/release/taskscope \
+            -output dist/taskscope-universal
+
+          make_app_zip "arm64" "target/aarch64-apple-darwin/release/taskscope"
+          make_app_zip "x86_64" "target/x86_64-apple-darwin/release/taskscope"
+          make_app_zip "universal" "dist/taskscope-universal"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: taskscope-macos
+          path: taskscope-macos-*.zip
+
+  attach-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Upload binaries to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "${TAG} — TASKSCOPE" --generate-notes
+          fi
+          gh release upload "$TAG" \
+            artifacts/taskscope-windows/taskscope.exe \
+            artifacts/taskscope-macos/taskscope-macos-arm64.zip \
+            artifacts/taskscope-macos/taskscope-macos-x86_64.zip \
+            artifacts/taskscope-macos/taskscope-macos-universal.zip \
+            --clobber

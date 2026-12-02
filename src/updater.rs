@@ -1,6 +1,7 @@
 use chrono::{DateTime, Local};
 use eframe::egui;
 use std::fs::{self, File};
+#[cfg(windows)]
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::Command;
@@ -87,6 +88,7 @@ pub fn is_newer(remote: &str, current: &str) -> bool {
     }
 }
 
+#[allow(dead_code)]
 fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
     let rest = url
         .strip_prefix("https://")
@@ -348,6 +350,80 @@ mod win_http {
     }
 }
 
+#[cfg(not(windows))]
+mod win_http {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+
+    pub fn open_url(url: &str) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("open").arg(url).spawn();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = Command::new("xdg-open").arg(url).spawn();
+        }
+    }
+
+    pub fn stream_get<W: Write, F: FnMut(u64, u64)>(
+        url: &str,
+        extra_headers: &str,
+        writer: &mut W,
+        mut on_progress: F,
+    ) -> Result<u64, String> {
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "-fsSL",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "180",
+            "-A",
+            &format!("Taskscope/{}", super::CURRENT_VERSION),
+        ]);
+        for line in extra_headers.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                cmd.args(["-H", trimmed]);
+            }
+        }
+        cmd.arg(url).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to invoke curl: {}", e))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Failed to read curl stdout".to_string())?;
+
+        let mut downloaded = 0u64;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = stdout
+                .read(&mut buf)
+                .map_err(|e| format!("Read error: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            writer
+                .write_all(&buf[..n])
+                .map_err(|e| format!("Write error: {}", e))?;
+            downloaded += n as u64;
+            on_progress(downloaded, 0);
+        }
+
+        let status = child
+            .wait()
+            .map_err(|e| format!("curl wait failed: {}", e))?;
+        if !status.success() {
+            return Err(format!("Network request failed (curl exit {:?})", status.code()));
+        }
+        Ok(downloaded)
+    }
+}
+
 pub fn open_releases_page() {
     win_http::open_url(RELEASES_PAGE_URL);
 }
@@ -398,7 +474,8 @@ pub fn fetch_latest_release() -> Result<ReleaseInfo, String> {
         .and_then(|x| x.as_array())
         .ok_or_else(|| "No release assets found".to_string())?;
 
-    // Prefer exact `taskscope.exe`, fallback to any `.exe` asset
+    // Select platform-appropriate release asset
+    #[cfg(windows)]
     let asset = assets
         .iter()
         .find(|a| {
@@ -416,6 +493,51 @@ pub fn fetch_latest_release() -> Result<ReleaseInfo, String> {
             })
         })
         .ok_or_else(|| "No .exe binary attached to latest release".to_string())?;
+
+    #[cfg(target_os = "macos")]
+    let asset = {
+        let arch_hint = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x86_64"
+        };
+        assets
+            .iter()
+            .find(|a| {
+                a.get("name")
+                    .and_then(|n| n.as_str())
+                    .map(|n| {
+                        let l = n.to_lowercase();
+                        l.contains("macos") && l.contains(arch_hint) && l.ends_with(".zip")
+                    })
+                    .unwrap_or(false)
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    a.get("name")
+                        .and_then(|n| n.as_str())
+                        .map(|n| {
+                            let l = n.to_lowercase();
+                            l.contains("macos") && l.contains("universal") && l.ends_with(".zip")
+                        })
+                        .unwrap_or(false)
+                })
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    a.get("name")
+                        .and_then(|n| n.as_str())
+                        .map(|n| n.to_lowercase().contains("macos"))
+                        .unwrap_or(false)
+                })
+            })
+            .ok_or_else(|| format!("No macOS ({}) binary attached to latest release", arch_hint))?
+    };
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let asset = assets
+        .first()
+        .ok_or_else(|| "No release binary attached".to_string())?;
 
     let asset_name = asset
         .get("name")
@@ -565,13 +687,16 @@ pub fn download_and_install(
                     bytes_written, expected
                 ));
             }
-            let mut magic = [0u8; 2];
-            File::open(&new_path)
-                .and_then(|mut f| f.read_exact(&mut magic))
-                .map_err(|e| format!("Read verification failed: {}", e))?;
-            if &magic != b"MZ" {
-                let _ = fs::remove_file(&new_path);
-                return Err("Downloaded file is not a valid Windows executable".into());
+            #[cfg(windows)]
+            {
+                let mut magic = [0u8; 2];
+                File::open(&new_path)
+                    .and_then(|mut f| f.read_exact(&mut magic))
+                    .map_err(|e| format!("Read verification failed: {}", e))?;
+                if &magic != b"MZ" {
+                    let _ = fs::remove_file(&new_path);
+                    return Err("Downloaded file is not a valid Windows executable".into());
+                }
             }
 
             if let Ok(mut st) = shared.lock() {
@@ -581,23 +706,72 @@ pub fn download_and_install(
             }
             repaint_ctx.request_repaint();
 
-            // Atomic Win32 self-replace: Windows permits renaming a running .exe!
-            if old_path.exists() {
-                let _ = fs::remove_file(&old_path);
-            }
-            fs::rename(&cur_exe, &old_path)
-                .map_err(|e| format!("Failed to stage old executable: {}", e))?;
-            if let Err(e) = fs::rename(&new_path, &cur_exe) {
-                // Roll back so the user is never left without an executable
-                let _ = fs::rename(&old_path, &cur_exe);
-                let _ = fs::remove_file(&new_path);
-                return Err(format!("Failed to install new executable: {}", e));
+            #[cfg(windows)]
+            {
+                // Atomic Win32 self-replace: Windows permits renaming a running .exe!
+                if old_path.exists() {
+                    let _ = fs::remove_file(&old_path);
+                }
+                fs::rename(&cur_exe, &old_path)
+                    .map_err(|e| format!("Failed to stage old executable: {}", e))?;
+                if let Err(e) = fs::rename(&new_path, &cur_exe) {
+                    // Roll back so the user is never left without an executable
+                    let _ = fs::rename(&old_path, &cur_exe);
+                    let _ = fs::remove_file(&new_path);
+                    return Err(format!("Failed to install new executable: {}", e));
+                }
+
+                // Relaunch the newly installed version
+                Command::new(&cur_exe)
+                    .spawn()
+                    .map_err(|e| format!("Updated, but failed to relaunch: {}", e))?;
             }
 
-            // Relaunch the newly installed version
-            Command::new(&cur_exe)
-                .spawn()
-                .map_err(|e| format!("Updated, but failed to relaunch: {}", e))?;
+            #[cfg(not(windows))]
+            {
+                let is_zip = info.asset_name.to_lowercase().ends_with(".zip");
+                let extracted_bin = if is_zip {
+                    let tmp_dir = std::env::temp_dir().join("taskscope_update_stage");
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    fs::create_dir_all(&tmp_dir)
+                        .map_err(|e| format!("Failed to create staging dir: {}", e))?;
+                    let status = Command::new("unzip")
+                        .args(["-o", "-q"])
+                        .arg(&new_path)
+                        .arg("-d")
+                        .arg(&tmp_dir)
+                        .status()
+                        .map_err(|e| format!("unzip failed: {}", e))?;
+                    let _ = fs::remove_file(&new_path);
+                    if !status.success() {
+                        return Err("Failed to unpack macOS update archive".into());
+                    }
+                    let app_bin = tmp_dir.join("TASKSCOPE.app/Contents/MacOS/taskscope");
+                    let raw_bin = tmp_dir.join("taskscope");
+                    if app_bin.exists() {
+                        app_bin
+                    } else if raw_bin.exists() {
+                        raw_bin
+                    } else {
+                        return Err("Updated taskscope binary not found in archive".into());
+                    }
+                } else {
+                    new_path.clone()
+                };
+
+                let _ = Command::new("chmod").args(["+x"]).arg(&extracted_bin).status();
+                if old_path.exists() {
+                    let _ = fs::remove_file(&old_path);
+                }
+                fs::rename(&cur_exe, &old_path)
+                    .map_err(|e| format!("Failed to stage old executable: {}", e))?;
+                if let Err(e) = fs::copy(&extracted_bin, &cur_exe) {
+                    let _ = fs::rename(&old_path, &cur_exe);
+                    return Err(format!("Failed to install new executable: {}", e));
+                }
+                let _ = Command::new("chmod").args(["+x"]).arg(&cur_exe).status();
+                let _ = Command::new(&cur_exe).spawn();
+            }
 
             if let Ok(mut st) = shared.lock() {
                 st.should_exit = true;

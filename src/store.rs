@@ -37,11 +37,17 @@ impl Language {
 pub enum ChassisFormFactor {
     DesktopAtx,
     Laptop,
+    MacMini,
+    MacStudio,
+    MacPro,
+    IMac,
+    MacBookPro,
+    MacBookAir,
 }
 
 impl Default for ChassisFormFactor {
     fn default() -> Self {
-        Self::DesktopAtx
+        crate::hardware::detect_default_chassis_form()
     }
 }
 
@@ -49,19 +55,40 @@ impl ChassisFormFactor {
     pub fn label(&self, ja: bool) -> &'static str {
         if ja {
             match self {
-                Self::DesktopAtx => "デスクトップ PC (ATX)",
-                Self::Laptop => "ノート PC (Laptop)",
+                Self::DesktopAtx => "デスクトップ (ATX)",
+                Self::Laptop => "ノート PC",
+                Self::MacMini => "Mac mini",
+                Self::MacStudio => "Mac Studio",
+                Self::MacPro => "Mac Pro",
+                Self::IMac => "iMac",
+                Self::MacBookPro => "MacBook Pro",
+                Self::MacBookAir => "MacBook Air",
             }
         } else {
             match self {
                 Self::DesktopAtx => "DESKTOP ATX",
                 Self::Laptop => "LAPTOP",
+                Self::MacMini => "MAC MINI",
+                Self::MacStudio => "MAC STUDIO",
+                Self::MacPro => "MAC PRO",
+                Self::IMac => "IMAC",
+                Self::MacBookPro => "MACBOOK PRO",
+                Self::MacBookAir => "MACBOOK AIR",
             }
         }
     }
 
     pub fn all() -> &'static [ChassisFormFactor] {
-        &[Self::DesktopAtx, Self::Laptop]
+        &[
+            Self::DesktopAtx,
+            Self::Laptop,
+            Self::MacMini,
+            Self::MacStudio,
+            Self::MacPro,
+            Self::IMac,
+            Self::MacBookPro,
+            Self::MacBookAir,
+        ]
     }
 }
 
@@ -229,7 +256,7 @@ impl Default for AppSettings {
             auto_check_updates: true,
             freeze_threshold_ms: 80,
             electricity_yen_per_kwh: 31.0,
-            chassis_form: ChassisFormFactor::DesktopAtx,
+            chassis_form: ChassisFormFactor::default(),
         }
     }
 }
