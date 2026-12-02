@@ -80,6 +80,7 @@ pub struct ChassisContext<'a> {
     pub selected_part: Option<ChassisPart>,
     pub hover_pos: Option<Pos2>,
     pub clicked_pos: Option<Pos2>,
+    #[allow(dead_code)]
     pub ja: bool,
     pub p: &'a Palette,
 }

@@ -13,7 +13,6 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum DeviceCategory {
-    All,
     Network,
     Usb,
     Bluetooth,
@@ -27,7 +26,6 @@ impl DeviceCategory {
     pub fn label(&self, ja: bool) -> &'static str {
         if ja {
             match self {
-                Self::All => "すべて",
                 Self::Network => "ネットワーク",
                 Self::Usb => "USB",
                 Self::Bluetooth => "Bluetooth",
@@ -38,7 +36,6 @@ impl DeviceCategory {
             }
         } else {
             match self {
-                Self::All => "ALL",
                 Self::Network => "NETWORK",
                 Self::Usb => "USB",
                 Self::Bluetooth => "BLUETOOTH",
@@ -52,7 +49,6 @@ impl DeviceCategory {
 
     pub fn all() -> &'static [DeviceCategory] {
         &[
-            Self::All,
             Self::Network,
             Self::Usb,
             Self::Bluetooth,
@@ -62,6 +58,13 @@ impl DeviceCategory {
             Self::Gaming,
         ]
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioTestChannel {
+    Left,
+    Right,
+    Stereo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -150,6 +153,7 @@ pub struct PingResult {
     pub host: String,
     pub running: bool,
     pub latency_ms: Option<f32>,
+    pub history_ms: VecDeque<f32>,
     pub summary: String,
     pub checked_at: Option<DateTime<Local>>,
 }
@@ -508,20 +512,20 @@ mod win_xinput {
         out
     }
 
-    pub fn rumble_pulse(slot: u32) {
+    pub fn rumble_pulse(slot: u32, left: u16, right: u16, ms: u64) {
         let Some(api) = load_api() else { return };
         let Some(ss) = api.set_state else { return };
         std::thread::spawn(move || unsafe {
             let on = XInputVibration {
-                w_left_motor_speed: 38_000,
-                w_right_motor_speed: 30_000,
+                w_left_motor_speed: left,
+                w_right_motor_speed: right,
             };
             let off = XInputVibration {
                 w_left_motor_speed: 0,
                 w_right_motor_speed: 0,
             };
             let _ = ss(slot, &on);
-            std::thread::sleep(std::time::Duration::from_millis(280));
+            std::thread::sleep(std::time::Duration::from_millis(ms));
             let _ = ss(slot, &off);
         });
     }
@@ -538,14 +542,14 @@ pub fn poll_xinput_gamepads() -> Vec<GamepadLiveState> {
     }
 }
 
-pub fn rumble_xinput_gamepad(slot: u32) {
+pub fn rumble_xinput_gamepad(slot: u32, left: u16, right: u16) {
     #[cfg(windows)]
     {
-        win_xinput::rumble_pulse(slot);
+        win_xinput::rumble_pulse(slot, left, right, 320);
     }
     #[cfg(not(windows))]
     {
-        let _ = slot;
+        let _ = (slot, left, right);
     }
 }
 
@@ -1160,12 +1164,21 @@ pub fn run_ping_test(
         if st.ping.running {
             return;
         }
+        let mut hist = if st.ping.host == target {
+            st.ping.history_ms.clone()
+        } else {
+            VecDeque::with_capacity(24)
+        };
+        while hist.len() > 20 {
+            hist.pop_front();
+        }
         st.ping = PingResult {
             host: target.clone(),
             running: true,
-            latency_ms: None,
+            latency_ms: st.ping.latency_ms,
+            history_ms: hist,
             summary: format!("{} へ Ping 送信中...", target),
-            checked_at: None,
+            checked_at: st.ping.checked_at,
         };
     }
     repaint_ctx.request_repaint();
@@ -1215,16 +1228,109 @@ pub fn run_ping_test(
         };
 
         if let Ok(mut st) = shared.lock() {
+            let mut hist = st.ping.history_ms.clone();
+            if let Some(ms) = lat {
+                hist.push_back(ms);
+                while hist.len() > 24 {
+                    hist.pop_front();
+                }
+            }
             st.ping = PingResult {
                 host: target,
                 running: false,
                 latency_ms: lat,
+                history_ms: hist,
                 summary,
                 checked_at: Some(Local::now()),
             };
         }
         repaint_ctx.request_repaint();
     });
+}
+
+/// Generates a clean 16-bit 44.1kHz stereo PCM WAV in memory and plays Left / Right / Stereo sine chime.
+pub fn play_stereo_test_tone(channel: AudioTestChannel) {
+    thread::spawn(move || {
+        let sample_rate: u32 = 44_100;
+        let duration_ms: u32 = 420;
+        let num_samples = (sample_rate * duration_ms / 1000) as usize;
+        let data_bytes = (num_samples * 4) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+
+        // Standard RIFF/WAVE header (PCM 16-bit stereo)
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // Stereo
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+        let (l_freq, r_freq, l_gain, r_gain) = match channel {
+            AudioTestChannel::Left => (440.0_f32, 0.0_f32, 0.32_f32, 0.0_f32),
+            AudioTestChannel::Right => (0.0_f32, 554.37_f32, 0.0_f32, 0.32_f32),
+            AudioTestChannel::Stereo => (440.0_f32, 554.37_f32, 0.28_f32, 0.28_f32),
+        };
+
+        for i in 0..num_samples {
+            let t = i as f32 / sample_rate as f32;
+            let env = if i < 800 {
+                i as f32 / 800.0
+            } else if i + 1800 > num_samples {
+                (num_samples.saturating_sub(i)) as f32 / 1800.0
+            } else {
+                1.0
+            };
+            let lv = (t * l_freq * std::f32::consts::TAU).sin() * l_gain * env;
+            let rv = (t * r_freq * std::f32::consts::TAU).sin() * r_gain * env;
+            let ls = (lv * 32767.0).clamp(-32767.0, 32767.0) as i16;
+            let rs = (rv * 32767.0).clamp(-32767.0, 32767.0) as i16;
+            wav.extend_from_slice(&ls.to_le_bytes());
+            wav.extend_from_slice(&rs.to_le_bytes());
+        }
+
+        #[cfg(windows)]
+        {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn PlaySoundW(sound: *const u8, hmod: isize, flags: u32) -> i32;
+            }
+            const SND_MEMORY: u32 = 0x0004;
+            const SND_SYNC: u32 = 0x0000;
+            const SND_NODEFAULT: u32 = 0x0002;
+            unsafe {
+                PlaySoundW(wav.as_ptr(), 0, SND_MEMORY | SND_SYNC | SND_NODEFAULT);
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let tmp = std::env::temp_dir().join("taskscope_test_tone.wav");
+            if std::fs::write(&tmp, &wav).is_ok() {
+                let _ = Command::new("afplay").arg(&tmp).status();
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+pub fn open_volume_mixer() {
+    let _ = Command::new("cmd.exe")
+        .args(["/C", "start", "", "ms-settings:apps-volume"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+#[cfg(not(windows))]
+pub fn open_volume_mixer() {
+    open_os_settings_for_category(DeviceCategory::Audio);
 }
 
 pub fn flush_dns_cache() -> Result<String, String> {
@@ -1252,25 +1358,6 @@ pub fn flush_dns_cache() -> Result<String, String> {
     }
 }
 
-pub fn play_audio_test_tone() {
-    #[cfg(windows)]
-    {
-        #[link(name = "user32")]
-        extern "system" {
-            fn MessageBeep(u_type: u32) -> i32;
-        }
-        unsafe {
-            MessageBeep(0x0000_0040);
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("afplay")
-            .arg("/System/Library/Sounds/Glass.aiff")
-            .spawn();
-    }
-}
-
 pub fn open_os_settings_for_category(cat: DeviceCategory) {
     #[cfg(windows)]
     {
@@ -1282,7 +1369,6 @@ pub fn open_os_settings_for_category(cat: DeviceCategory) {
             DeviceCategory::Usb => "ms-settings:usb",
             DeviceCategory::Input => "ms-settings:mousetouchpad",
             DeviceCategory::Gaming => "ms-settings:gaming-gamemode",
-            DeviceCategory::All => "ms-settings:connecteddevices",
         };
         let _ = Command::new("cmd.exe")
             .args(["/C", "start", "", uri])

@@ -3,6 +3,7 @@
 mod app;
 mod chassis;
 mod devices;
+mod devices_ui;
 mod freeze;
 mod hardware;
 mod monitor;
