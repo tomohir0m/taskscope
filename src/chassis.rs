@@ -1642,18 +1642,9 @@ fn draw_macbook_air(painter: &egui::Painter, area: Rect, ctx: &ChassisContext<'_
 
     let top_h = inner.height() * 0.50;
     let r1h = top_h * 0.62;
-    let spread_w = (inner.width() * 0.20).clamp(64.0, 114.0);
-    let spread_r = Rect::from_min_size(inner.min, Vec2::new(spread_w, r1h));
-    let cpu_col = thermal_color(tp.cpu_temp_c, p);
-    draw_part_card(painter, spread_r, ChassisPart::RearFan, ctx, with_alpha(cpu_col, 16), p.hairline, 6.0, format!("ファンレス (0 dB) · {:.0}°C", tp.cpu_temp_c), &mut out);
-    painter.text(Pos2::new(spread_r.center().x, spread_r.center().y - 7.0), Align2::CENTER_CENTER, if ctx.ja { "ファンレス" } else { "FANLESS" }, FontId::monospace(9.5), p.ink);
-    painter.text(Pos2::new(spread_r.center().x, spread_r.center().y + 8.0), Align2::CENTER_CENTER, "0 RPM · 0 dB", FontId::monospace(8.0), cpu_col);
-
-    let ml = spread_r.max.x + gap;
-    let mw = (inner.max.x - ml).max(140.0);
-    let hw = (mw - gap) * 0.5;
-    draw_cpu_ihs(painter, Rect::from_min_size(Pos2::new(ml, inner.min.y), Vec2::new(hw, r1h)), ctx, &mut out);
-    draw_gpu_shroud(painter, Rect::from_min_size(Pos2::new(ml + hw + gap, inner.min.y), Vec2::new(hw, r1h)), ctx, false, &mut out);
+    let hw = (inner.width() - gap) * 0.5;
+    draw_cpu_ihs(painter, Rect::from_min_size(inner.min, Vec2::new(hw, r1h)), ctx, &mut out);
+    draw_gpu_shroud(painter, Rect::from_min_size(Pos2::new(inner.min.x + hw + gap, inner.min.y), Vec2::new(hw, r1h)), ctx, false, &mut out);
 
     let sub_y = inner.min.y + r1h + gap;
     let sub_h = (top_h - r1h - gap).max(30.0);

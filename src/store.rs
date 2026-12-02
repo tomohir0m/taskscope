@@ -54,9 +54,20 @@ impl Default for ChassisFormFactor {
 
 impl ChassisFormFactor {
     pub fn resolve(self) -> Self {
-        match self {
-            Self::Auto => crate::hardware::detect_default_chassis_form(),
-            other => other,
+        #[cfg(not(target_os = "macos"))]
+        {
+            match self {
+                Self::Auto => crate::hardware::detect_default_chassis_form(),
+                Self::DesktopAtx | Self::Laptop => self,
+                _ => crate::hardware::detect_default_chassis_form(),
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            match self {
+                Self::Auto => crate::hardware::detect_default_chassis_form(),
+                other => other,
+            }
         }
     }
 
@@ -89,17 +100,22 @@ impl ChassisFormFactor {
     }
 
     pub fn all() -> &'static [ChassisFormFactor] {
-        &[
-            Self::Auto,
-            Self::DesktopAtx,
-            Self::Laptop,
-            Self::MacMini,
-            Self::MacStudio,
-            Self::MacPro,
-            Self::IMac,
-            Self::MacBookPro,
-            Self::MacBookAir,
-        ]
+        #[cfg(target_os = "macos")]
+        {
+            &[
+                Self::Auto,
+                Self::MacMini,
+                Self::MacStudio,
+                Self::MacPro,
+                Self::IMac,
+                Self::MacBookPro,
+                Self::MacBookAir,
+            ]
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            &[Self::Auto, Self::DesktopAtx, Self::Laptop]
+        }
     }
 }
 

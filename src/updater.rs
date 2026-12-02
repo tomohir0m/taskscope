@@ -496,20 +496,12 @@ pub fn fetch_latest_release() -> Result<ReleaseInfo, String> {
 
     #[cfg(target_os = "macos")]
     let asset = {
-        let arch_hint = if cfg!(target_arch = "aarch64") {
-            "arm64"
-        } else {
-            "x86_64"
-        };
         assets
             .iter()
             .find(|a| {
                 a.get("name")
                     .and_then(|n| n.as_str())
-                    .map(|n| {
-                        let l = n.to_lowercase();
-                        l.contains("macos") && l.contains(arch_hint) && l.ends_with(".zip")
-                    })
+                    .map(|n| n.eq_ignore_ascii_case("taskscope-macos.zip"))
                     .unwrap_or(false)
             })
             .or_else(|| {
@@ -527,11 +519,11 @@ pub fn fetch_latest_release() -> Result<ReleaseInfo, String> {
                 assets.iter().find(|a| {
                     a.get("name")
                         .and_then(|n| n.as_str())
-                        .map(|n| n.to_lowercase().contains("macos"))
+                        .map(|n| n.to_lowercase().contains("macos") && n.to_lowercase().ends_with(".zip"))
                         .unwrap_or(false)
                 })
             })
-            .ok_or_else(|| format!("No macOS ({}) binary attached to latest release", arch_hint))?
+            .ok_or_else(|| "No macOS archive attached to latest release".to_string())?
     };
 
     #[cfg(not(any(windows, target_os = "macos")))]

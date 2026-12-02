@@ -1521,18 +1521,35 @@ impl TaskscopeApp {
         p: &Palette,
     ) {
         let ja = self.ja();
-        let bar_rect = ui.max_rect();
+        let any_modal = self.settings_open
+            || self.update_modal_open
+            || self.run_dialog_open
+            || self.lock_finder_open
+            || self.picker_open;
+        let bar_rect = ui.max_rect().expand2(Vec2::new(18.0, 0.0));
         let drag_resp = ui.interact(bar_rect, ui.id().with("title_drag"), Sense::click_and_drag());
-        if drag_resp.drag_started_by(egui::PointerButton::Primary) {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-        }
-        if drag_resp.double_clicked() {
-            let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-            ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+        if !any_modal {
+            if drag_resp.double_clicked() {
+                let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+            } else {
+                let wants_drag = drag_resp.drag_started_by(egui::PointerButton::Primary)
+                    || (drag_resp.is_pointer_button_down_on()
+                        && ctx.input(|i| {
+                            i.pointer.primary_down() && i.pointer.delta().length_sq() > 0.25
+                        }));
+                if wants_drag {
+                    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    if is_max {
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+                    }
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+            }
         }
 
         ui.horizontal_centered(|ui| {
-            let (mr, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+            let (_, mr) = ui.allocate_space(Vec2::splat(16.0));
             let mp = ui.painter();
             mp.rect_stroke(
                 mr.shrink(0.5),
@@ -1549,11 +1566,11 @@ impl TaskscopeApp {
             }
             ui.add_space(5.0);
             if p.is_fluent {
-                ui.label(RichText::new("Taskscope").size(13.0).strong().color(p.ink));
+                ui.add(egui::Label::new(RichText::new("Taskscope").size(13.0).strong().color(p.ink)).selectable(false));
                 ui.add_space(10.0);
-                ui.label(RichText::new(self.tab.label(ja, true)).size(12.0).color(p.ink_dim));
+                ui.add(egui::Label::new(RichText::new(self.tab.label(ja, true)).size(12.0).color(p.ink_dim)).selectable(false));
             } else {
-                ui.label(RichText::new("T A S K S C O P E").monospace().size(12.0).strong().color(p.ink));
+                ui.add(egui::Label::new(RichText::new("T A S K S C O P E").monospace().size(12.0).strong().color(p.ink)).selectable(false));
                 ui.add_space(14.0);
                 for &tab in ActiveTab::all() {
                     let active = self.tab == tab;
@@ -1619,7 +1636,7 @@ impl TaskscopeApp {
                 }
 
                 ui.add_space(10.0);
-                let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
+                let (_, sep) = ui.allocate_space(Vec2::new(1.0, 16.0));
                 ui.painter().line_segment(
                     [sep.center_top(), sep.center_bottom()],
                     Stroke::new(1.0_f32, p.hairline),
@@ -3242,17 +3259,15 @@ impl TaskscopeApp {
                             false,
                             p,
                         );
-                        catalog_row(
-                            ui,
-                            if ja { "冷却ファン" } else { "COOLER" },
-                            &if tp.cpu_fan_rpm == 0 {
-                                "ファンレス (0 RPM)".into()
-                            } else {
-                                format!("{} RPM", tp.cpu_fan_rpm)
-                            },
-                            false,
-                            p,
-                        );
+                        if tp.cpu_fan_rpm > 0 {
+                            catalog_row(
+                                ui,
+                                if ja { "冷却ファン" } else { "COOLER" },
+                                &format!("{} RPM", tp.cpu_fan_rpm),
+                                false,
+                                p,
+                            );
+                        }
 
                         ui.add_space(10.0);
                         section_heading(ui, "TOP CPU PROCESSES", if ja { "CPU 上位プロセス" } else { "Top CPU Processes" }, p);
@@ -6163,6 +6178,21 @@ impl TaskscopeApp {
 
         let mut do_rescan = false;
         let mut do_elevate = false;
+        let mut jump_pid: Option<u32> = None;
+        let mut copy_text: Option<(String, String)> = None;
+
+        // Snapshot live processes to match wake-lock sources back to running PIDs
+        let live_procs: Vec<(u32, String, String)> = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|s| s.snapshot.as_ref().map(|sn| {
+                sn.processes
+                    .iter()
+                    .map(|pr| (pr.pid, pr.name.clone(), pr.exe_path.clone()))
+                    .collect()
+            }))
+            .unwrap_or_default();
 
         ui.horizontal(|ui| {
             section_heading(
@@ -6180,6 +6210,21 @@ impl TaskscopeApp {
                     do_rescan = true;
                 }
                 if let Some(rep) = &self.wake_report {
+                    if !rep.items.is_empty()
+                        && action_btn(ui, if ja { "すべてコピー" } else { "COPY ALL" }, false, p)
+                    {
+                        let mut buf = String::new();
+                        for it in &rep.items {
+                            buf.push_str(&format!(
+                                "[{}] [{}] {} | {}\n",
+                                it.category, it.kind, it.source, it.reason
+                            ));
+                        }
+                        copy_text = Some((
+                            buf,
+                            if ja { "一覧をコピーしました".into() } else { "COPIED ALL".into() },
+                        ));
+                    }
                     ui.label(
                         RichText::new(format!("{}", rep.checked_at.format("%H:%M:%S")))
                             .monospace()
@@ -6204,17 +6249,7 @@ impl TaskscopeApp {
                         .size(12.5)
                         .color(p.ink),
                     );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(if ja {
-                            "下のボタンから管理者として TASKSCOPE を再起動すると、スリープ阻害診断やシステム項目の制御もそのまま利用できます。"
-                        } else {
-                            "Relaunch TASKSCOPE as Administrator to inspect wake locks and manage system-level items."
-                        })
-                        .size(11.0)
-                        .color(p.ink_mid),
-                    );
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
                     if action_btn(ui, if ja { "管理者として再起動 (UAC)" } else { "RELAUNCH AS ADMIN (UAC)" }, true, p) {
                         do_elevate = true;
                     }
@@ -6247,10 +6282,12 @@ impl TaskscopeApp {
                     .inner_margin(egui::Margin::same(1.0))
                     .show(ui, |ui| {
                         let w = ui.available_width();
-                        let c_cat = 128.0_f32;
-                        let c_kind = 104.0_f32;
-                        let c_src = (w * 0.36).clamp(180.0, 340.0);
-                        let c_reason = (w - c_cat - c_kind - c_src).max(160.0);
+                        let c_cat = 112.0_f32;
+                        let c_kind = 86.0_f32;
+                        let c_act = 128.0_f32;
+                        let rem = (w - c_cat - c_kind - c_act).max(240.0);
+                        let c_src = (rem * 0.54).max(140.0);
+                        let c_reason = (rem - c_src).max(100.0);
 
                         let inner_r = (p.card_radius - 1.0).max(0.0);
                         let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
@@ -6262,47 +6299,156 @@ impl TaskscopeApp {
                         let hx1 = hrect.min.x + c_cat;
                         let hx2 = hx1 + c_kind;
                         let hx3 = hx2 + c_src;
-                        for &vx in &[hx1, hx2, hx3] {
+                        let hx4 = hx3 + c_reason;
+                        for &vx in &[hx1, hx2, hx3, hx4] {
                             hp.line_segment([Pos2::new(vx, hrect.min.y + 5.0), Pos2::new(vx, hrect.max.y - 5.0)], Stroke::new(1.0_f32, p.hairline));
                         }
                         hp.text(Pos2::new(hrect.min.x + 10.0, hcy), Align2::LEFT_CENTER, if ja { "カテゴリ" } else { "CATEGORY" }, hf.clone(), p.ink_dim);
                         hp.text(Pos2::new(hx1 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "種別" } else { "TYPE" }, hf.clone(), p.ink_dim);
-                        hp.text(Pos2::new(hx2 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "発生元" } else { "SOURCE" }, hf.clone(), p.ink_dim);
-                        hp.text(Pos2::new(hx3 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "理由" } else { "REASON" }, hf, p.ink_dim);
+                        hp.text(Pos2::new(hx2 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "プロセス / 発生元" } else { "PROCESS / SOURCE" }, hf.clone(), p.ink_dim);
+                        hp.text(Pos2::new(hx3 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "理由" } else { "REASON" }, hf.clone(), p.ink_dim);
+                        hp.text(Pos2::new(hx4 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "操作" } else { "ACTIONS" }, hf, p.ink_dim);
 
-                        let row_h = 34.0_f32;
+                        let row_h = 38.0_f32;
                         let vdiv = with_alpha(p.hairline, 110);
                         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             for (idx, it) in rep.items.iter().enumerate() {
-                                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+                                // Match live PID from WakeLockItem (direct PID, path suffix, or exe filename)
+                                let matched_proc = it
+                                    .pid
+                                    .and_then(|pid| live_procs.iter().find(|(p0, _, _)| *p0 == pid))
+                                    .or_else(|| {
+                                        let src_low = it.source.to_lowercase();
+                                        let suffix = src_low
+                                            .split('\\')
+                                            .skip(3)
+                                            .collect::<Vec<_>>()
+                                            .join("\\");
+                                        if suffix.len() > 4 {
+                                            live_procs.iter().find(|(_, _, exe)| {
+                                                !exe.is_empty() && exe.to_lowercase().ends_with(&suffix)
+                                            })
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .or_else(|| {
+                                        let exe_low = it.exe_name.as_deref()?.to_lowercase();
+                                        live_procs.iter().find(|(_, name, exe)| {
+                                            name.to_lowercase() == exe_low
+                                                || exe.to_lowercase().ends_with(&format!("\\{}", exe_low))
+                                                || exe.to_lowercase().ends_with(&format!("/{}", exe_low))
+                                        })
+                                    });
+
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
                                 let x0 = rect.min.x;
                                 let x1 = x0 + c_cat;
                                 let x2 = x1 + c_kind;
                                 let x3 = x2 + c_src;
+                                let x4 = x3 + c_reason;
                                 let cy = rect.center().y;
-                                let pt = ui.painter();
-                                if idx % 2 == 1 {
-                                    pt.rect_filled(rect, Rounding::ZERO, p.row_alt);
+                                {
+                                    let pt = ui.painter();
+                                    if resp.hovered() {
+                                        pt.rect_filled(rect, Rounding::ZERO, p.hover);
+                                    } else if idx % 2 == 1 {
+                                        pt.rect_filled(rect, Rounding::ZERO, p.row_alt);
+                                    }
+                                    for &vx in &[x1, x2, x3, x4] {
+                                        pt.line_segment([Pos2::new(vx, rect.min.y), Pos2::new(vx, rect.max.y)], Stroke::new(0.8_f32, vdiv));
+                                    }
+                                    let cat_loc = localize_wake_category(&it.category, ja);
+                                    pt.text(Pos2::new(x0 + 10.0, cy), Align2::LEFT_CENTER, cat_loc, FontId::proportional(11.0), p.warn);
+                                    pt.text(Pos2::new(x1 + 10.0, cy), Align2::LEFT_CENTER, &it.kind, FontId::monospace(9.5), p.ink_dim);
+
+                                    let src_clip = Rect::from_min_max(Pos2::new(x2 + 10.0, rect.min.y), Pos2::new(x3 - 6.0, rect.max.y));
+                                    if let Some((pid, pname, _)) = matched_proc {
+                                        pt.with_clip_rect(src_clip).text(
+                                            Pos2::new(x2 + 10.0, rect.min.y + 12.0),
+                                            Align2::LEFT_CENTER,
+                                            format!("{}  (PID {})", pname, pid),
+                                            FontId::proportional(11.0),
+                                            p.accent,
+                                        );
+                                        pt.with_clip_rect(src_clip).text(
+                                            Pos2::new(x2 + 10.0, rect.max.y - 10.0),
+                                            Align2::LEFT_CENTER,
+                                            &it.source,
+                                            FontId::monospace(8.5),
+                                            p.ink_dim,
+                                        );
+                                    } else {
+                                        pt.with_clip_rect(src_clip).text(
+                                            Pos2::new(x2 + 10.0, cy),
+                                            Align2::LEFT_CENTER,
+                                            &it.source,
+                                            FontId::monospace(10.0),
+                                            p.ink,
+                                        );
+                                    }
+                                    let rsn = if it.reason.is_empty() { "—" } else { &it.reason };
+                                    pt.with_clip_rect(Rect::from_min_max(Pos2::new(x3 + 10.0, rect.min.y), Pos2::new(x4 - 6.0, rect.max.y)))
+                                        .text(Pos2::new(x3 + 10.0, cy), Align2::LEFT_CENTER, rsn, FontId::proportional(10.5), p.ink_mid);
+                                    pt.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(0.8_f32, vdiv));
                                 }
-                                for &vx in &[x1, x2, x3] {
-                                    pt.line_segment([Pos2::new(vx, rect.min.y), Pos2::new(vx, rect.max.y)], Stroke::new(0.8_f32, vdiv));
+
+                                // Interactive Action Buttons inside the right column
+                                let act_rect = Rect::from_min_max(Pos2::new(x4 + 6.0, rect.min.y + 6.0), Pos2::new(rect.max.x - 6.0, rect.max.y - 6.0));
+                                let mut act_ui = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(act_rect)
+                                        .layout(Layout::left_to_right(Align::Center)),
+                                );
+                                if let Some((pid, _, _)) = matched_proc {
+                                    if compact_btn(&mut act_ui, if ja { "開く" } else { "OPEN" }, p) {
+                                        jump_pid = Some(*pid);
+                                    }
                                 }
-                                let cat_loc = localize_wake_category(&it.category, ja);
-                                pt.text(Pos2::new(x0 + 10.0, cy), Align2::LEFT_CENTER, cat_loc, FontId::proportional(11.0), p.warn);
-                                pt.text(Pos2::new(x1 + 10.0, cy), Align2::LEFT_CENTER, &it.kind, FontId::monospace(10.0), p.ink_dim);
-                                pt.with_clip_rect(Rect::from_min_max(Pos2::new(x2 + 10.0, rect.min.y), Pos2::new(x3 - 6.0, rect.max.y)))
-                                    .text(Pos2::new(x2 + 10.0, cy), Align2::LEFT_CENTER, &it.source, FontId::monospace(10.5), p.ink);
-                                let rsn = if it.reason.is_empty() { "—" } else { &it.reason };
-                                pt.with_clip_rect(Rect::from_min_max(Pos2::new(x3 + 10.0, rect.min.y), Pos2::new(x3 + c_reason - 8.0, rect.max.y)))
-                                    .text(Pos2::new(x3 + 10.0, cy), Align2::LEFT_CENTER, rsn, FontId::proportional(11.0), p.ink_mid);
-                                pt.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(0.8_f32, vdiv));
+                                if compact_btn(&mut act_ui, if ja { "コピー" } else { "COPY" }, p) {
+                                    let full = format!("[{}] {} | {}", it.kind, it.source, it.reason);
+                                    copy_text = Some((
+                                        full,
+                                        if ja { "コピーしました".into() } else { "COPIED".into() },
+                                    ));
+                                }
+
+                                // Right-click context menu on row
+                                let src_cp = it.source.clone();
+                                let full_cp = format!("[{}] [{}] {} | {}", it.category, it.kind, it.source, it.reason);
+                                let matched_pid_cp = matched_proc.map(|(pid, _, _)| *pid);
+                                resp.context_menu(|ui| {
+                                    if let Some(pid) = matched_pid_cp {
+                                        if ui.button(if ja { "プロセスを開く" } else { "Inspect process" }).clicked() {
+                                            jump_pid = Some(pid);
+                                            ui.close_menu();
+                                        }
+                                    }
+                                    if ui.button(if ja { "発生元をコピー" } else { "Copy source" }).clicked() {
+                                        copy_text = Some((src_cp.clone(), if ja { "発生元をコピーしました".into() } else { "COPIED SOURCE".into() }));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button(if ja { "行全体をコピー" } else { "Copy full row" }).clicked() {
+                                        copy_text = Some((full_cp.clone(), if ja { "コピーしました".into() } else { "COPIED".into() }));
+                                        ui.close_menu();
+                                    }
+                                });
                             }
                         });
                     });
             }
         }
 
+        if let Some((txt, msg)) = copy_text {
+            ctx.copy_text(txt);
+            self.notify(msg);
+        }
+        if let Some(pid) = jump_pid {
+            self.selected_pid = Some(pid);
+            self.tab = ActiveTab::Processes;
+            self.notify(format!("PID {} を開きました", pid));
+        }
         if do_rescan {
             self.wake_report = Some(query_wake_locks());
             self.notify(if ja { "スリープ阻害を再診断しました" } else { "WAKE LOCKS UPDATED" });

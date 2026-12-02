@@ -1087,6 +1087,24 @@ pub struct WakeLockItem {
     pub kind: String,
     pub source: String,
     pub reason: String,
+    pub pid: Option<u32>,
+    pub exe_name: Option<String>,
+}
+
+#[allow(dead_code)]
+fn extract_exe_basename(source: &str) -> Option<String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip trailing "(service_name)" if present
+    let base = trimmed.split(" (").next().unwrap_or(trimmed).trim();
+    let file = base.rsplit(['\\', '/']).next().unwrap_or(base).trim();
+    if file.is_empty() {
+        None
+    } else {
+        Some(file.to_string())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1100,11 +1118,23 @@ pub struct WakeLockReport {
 #[cfg(windows)]
 pub fn query_wake_locks() -> WakeLockReport {
     let checked_at = Local::now();
-    let Ok(out) = Command::new("powercfg")
-        .arg("/requests")
+    let out = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; powercfg /requests",
+        ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-    else {
+        .or_else(|_| {
+            Command::new("powercfg")
+                .arg("/requests")
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+        });
+
+    let Ok(out) = out else {
         return WakeLockReport {
             checked_at,
             requires_admin: false,
@@ -1169,11 +1199,14 @@ pub fn query_wake_locks() -> WakeLockReport {
                     lines.next();
                 }
             }
+            let exe_name = extract_exe_basename(&source);
             items.push(WakeLockItem {
                 category: cur_cat.clone(),
                 kind,
                 source,
                 reason,
+                pid: None,
+                exe_name,
             });
         }
     }
@@ -1439,11 +1472,23 @@ pub fn query_wake_locks() -> WakeLockReport {
                         .trim()
                         .trim_matches('"')
                         .to_string();
+                    let pid_val = source
+                        .strip_prefix("pid ")
+                        .and_then(|s| s.split('(').next())
+                        .and_then(|s| s.trim().parse::<u32>().ok());
+                    let exe_name = source
+                        .split('(')
+                        .nth(1)
+                        .and_then(|s| s.split(')').next())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
                     items.push(WakeLockItem {
                         category: "PMSET".into(),
                         kind,
                         source,
                         reason,
+                        pid: pid_val,
+                        exe_name,
                     });
                 }
             }

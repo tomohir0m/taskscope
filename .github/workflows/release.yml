@@ -35,7 +35,7 @@ jobs:
         run: cargo build --release --target aarch64-apple-darwin
       - name: Build Intel Mac (x86_64)
         run: cargo build --release --target x86_64-apple-darwin
-      - name: Package .app bundles (arm64, x86_64, universal)
+      - name: Package Universal .app bundle (Apple Silicon + Intel)
         shell: bash
         run: |
           set -euo pipefail
@@ -44,16 +44,14 @@ jobs:
             VER=$(grep '^version' Cargo.toml | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
           fi
 
-          make_app_zip() {
-            local label="$1"
-            local bin_path="$2"
-            local stage="dist/${label}"
-            local app="${stage}/TASKSCOPE.app"
-            rm -rf "${stage}"
-            mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Resources"
-            cp "${bin_path}" "${app}/Contents/MacOS/taskscope"
-            chmod +x "${app}/Contents/MacOS/taskscope"
-            sed 's/^          //' > "${app}/Contents/Info.plist" <<EOF
+          mkdir -p dist/universal/TASKSCOPE.app/Contents/MacOS dist/universal/TASKSCOPE.app/Contents/Resources
+          lipo -create \
+            target/aarch64-apple-darwin/release/taskscope \
+            target/x86_64-apple-darwin/release/taskscope \
+            -output dist/universal/TASKSCOPE.app/Contents/MacOS/taskscope
+          chmod +x dist/universal/TASKSCOPE.app/Contents/MacOS/taskscope
+
+          cat > dist/universal/TASKSCOPE.app/Contents/Info.plist <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -79,23 +77,12 @@ jobs:
           </dict>
           </plist>
           EOF
-            codesign --force --deep --sign - "${app}"
-            (cd "${stage}" && ditto -c -k --sequesterRsrc --keepParent "TASKSCOPE.app" "../../taskscope-macos-${label}.zip")
-          }
-
-          mkdir -p dist
-          lipo -create \
-            target/aarch64-apple-darwin/release/taskscope \
-            target/x86_64-apple-darwin/release/taskscope \
-            -output dist/taskscope-universal
-
-          make_app_zip "arm64" "target/aarch64-apple-darwin/release/taskscope"
-          make_app_zip "x86_64" "target/x86_64-apple-darwin/release/taskscope"
-          make_app_zip "universal" "dist/taskscope-universal"
+          codesign --force --deep --sign - dist/universal/TASKSCOPE.app
+          (cd dist/universal && ditto -c -k --sequesterRsrc --keepParent "TASKSCOPE.app" "../../taskscope-macos.zip")
       - uses: actions/upload-artifact@v4
         with:
           name: taskscope-macos
-          path: taskscope-macos-*.zip
+          path: taskscope-macos.zip
 
   attach-release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -116,7 +103,5 @@ jobs:
           fi
           gh release upload "$TAG" \
             artifacts/taskscope-windows/taskscope.exe \
-            artifacts/taskscope-macos/taskscope-macos-arm64.zip \
-            artifacts/taskscope-macos/taskscope-macos-x86_64.zip \
-            artifacts/taskscope-macos/taskscope-macos-universal.zip \
+            artifacts/taskscope-macos/taskscope-macos.zip \
             --clobber
