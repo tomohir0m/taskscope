@@ -1,3 +1,7 @@
+use crate::hardware::{
+    build_thermal_power, query_external_sensors, ExternalSensorDump, PdhGpuCollector,
+    ThermalPowerMetrics,
+};
 use chrono::{DateTime, Local};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -1626,6 +1630,8 @@ pub struct ProcessEntry {
     pub ppid: Option<u32>,
     pub name: String,
     pub cpu_pct: f32,
+    pub gpu_pct: f32,
+    pub gpu_mem_mb: f64,
     pub memory_mb: f64,
     pub virtual_mb: f64,
     pub disk_read_kbs: f64,
@@ -1657,10 +1663,22 @@ pub struct NetAdapterInfo {
 pub struct GpuMetrics {
     pub name: String,
     pub util_pct: f32,
+    pub mem_ctrl_pct: Option<f32>,
     pub vram_used_mb: f64,
     pub vram_total_mb: f64,
     pub temp_c: Option<f32>,
+    pub fan_pct: Option<f32>,
     pub power_w: Option<f32>,
+    pub power_limit_w: Option<f32>,
+    pub clock_core_mhz: Option<u32>,
+    pub clock_mem_mhz: Option<u32>,
+    pub driver_version: Option<String>,
+    pub pcie_gen: Option<u8>,
+    pub pcie_width: Option<u8>,
+    pub engine_3d_pct: f32,
+    pub engine_copy_pct: f32,
+    pub engine_decode_pct: f32,
+    pub engine_encode_pct: f32,
     pub live_telemetry: bool,
 }
 
@@ -1673,6 +1691,10 @@ pub struct SystemHistoryPoint {
     pub net_rx_kbs: f64,
     pub net_tx_kbs: f64,
     pub gpu_pct: f32,
+    pub gpu_vram_pct: f32,
+    pub total_watts: f32,
+    pub gpu_temp_c: f32,
+    pub cpu_temp_c: f32,
 }
 
 impl SystemHistoryPoint {
@@ -1734,6 +1756,7 @@ pub struct MonitorSnapshot {
     pub net_tx_kbs: f64,
 
     pub gpu: GpuMetrics,
+    pub thermal_power: ThermalPowerMetrics,
     pub disks: Vec<DiskVolumeInfo>,
     pub networks: Vec<NetAdapterInfo>,
     pub processes: Vec<ProcessEntry>,
@@ -1748,7 +1771,7 @@ pub struct MonitorShared {
     pub focus_events: VecDeque<FocusEvent>,
     pub clipboard_events: VecDeque<ClipboardEvent>,
     pub core_history: Vec<VecDeque<f32>>,
-    pub proc_history: HashMap<u32, VecDeque<(f32, f64)>>,
+    pub proc_history: HashMap<u32, VecDeque<(f32, f64, f32)>>,
     pub suspended_pids: HashMap<u32, bool>,
     pub alerts: VecDeque<AlertEvent>,
     pub startup_entries: Vec<StartupEntry>,
@@ -1952,13 +1975,39 @@ pub fn spawn_monitor_worker(
         let mut last_gpu_poll = Instant::now() - Duration::from_secs(10);
         let mut last_sock_poll = Instant::now() - Duration::from_secs(10);
         let mut last_alert_at = Instant::now() - Duration::from_secs(30);
+        let mut pdh_gpu = PdhGpuCollector::new();
+        let ext_sensors: Arc<Mutex<ExternalSensorDump>> =
+            Arc::new(Mutex::new(ExternalSensorDump::default()));
+        {
+            let ext_clone = ext_sensors.clone();
+            thread::spawn(move || loop {
+                let dump = query_external_sensors();
+                if let Ok(mut guard) = ext_clone.lock() {
+                    *guard = dump;
+                }
+                thread::sleep(Duration::from_secs(5));
+            });
+        }
+        let mut session_wh: f64 = 0.0;
         let mut cached_gpu = GpuMetrics {
             name: fallback_gpu_name,
             util_pct: 0.0,
+            mem_ctrl_pct: None,
             vram_used_mb: 0.0,
             vram_total_mb: 0.0,
             temp_c: None,
+            fan_pct: None,
             power_w: None,
+            power_limit_w: None,
+            clock_core_mhz: None,
+            clock_mem_mhz: None,
+            driver_version: None,
+            pcie_gen: None,
+            pcie_width: None,
+            engine_3d_pct: 0.0,
+            engine_copy_pct: 0.0,
+            engine_decode_pct: 0.0,
+            engine_encode_pct: 0.0,
             live_telemetry: false,
         };
         let mut cached_sockets: Vec<SocketBrief> = Vec::new();
@@ -2008,6 +2057,8 @@ pub fn spawn_monitor_worker(
             let swap_total_gb = sys.total_swap() as f64 / 1_073_741_824.0;
             let swap_used_gb = sys.used_swap() as f64 / 1_073_741_824.0;
 
+            let pdh_sample = pdh_gpu.as_mut().map(|c| c.sample()).unwrap_or_default();
+
             let mut total_disk_read_kbs = 0.0_f64;
             let mut total_disk_write_kbs = 0.0_f64;
 
@@ -2020,6 +2071,8 @@ pub fn spawn_monitor_worker(
                 pid_name_map.insert(pid_u32, name.clone());
 
                 let cpu_pct = (proc_.cpu_usage() / logical_cores as f32).clamp(0.0, 100.0);
+                let gpu_pct = pdh_sample.per_pid_gpu_pct.get(&pid_u32).copied().unwrap_or(0.0);
+                let gpu_mem_mb = pdh_sample.per_pid_vram_mb.get(&pid_u32).copied().unwrap_or(0.0);
                 let memory_mb = proc_.memory() as f64 / 1_048_576.0;
                 let virtual_mb = proc_.virtual_memory() as f64 / 1_048_576.0;
                 let du = proc_.disk_usage();
@@ -2044,6 +2097,8 @@ pub fn spawn_monitor_worker(
                     ppid: proc_.parent().map(|p| p.as_u32()),
                     name,
                     cpu_pct,
+                    gpu_pct,
+                    gpu_mem_mb,
                     memory_mb,
                     virtual_mb,
                     disk_read_kbs: rd_kbs,
@@ -2100,13 +2155,49 @@ pub fn spawn_monitor_worker(
                 }
             }
 
+            // Merge live PDH GPU engine & VRAM telemetry (works for NVIDIA, AMD & Intel!)
+            cached_gpu.engine_3d_pct = pdh_sample.engine_3d_pct;
+            cached_gpu.engine_copy_pct = pdh_sample.engine_copy_pct;
+            cached_gpu.engine_decode_pct = pdh_sample.engine_decode_pct;
+            cached_gpu.engine_encode_pct = pdh_sample.engine_encode_pct;
+            if !nvidia_available && (pdh_sample.total_gpu_pct > 0.0 || pdh_sample.total_vram_mb > 0.0) {
+                cached_gpu.util_pct = pdh_sample.total_gpu_pct;
+                cached_gpu.vram_used_mb = pdh_sample.total_vram_mb;
+                cached_gpu.live_telemetry = true;
+            } else if nvidia_available && cached_gpu.util_pct < 0.5 && pdh_sample.total_gpu_pct > 0.5 {
+                // Keep fresh 1s responsiveness between 2s nvidia-smi polls
+                cached_gpu.util_pct = pdh_sample.total_gpu_pct;
+            }
+
             if last_sock_poll.elapsed() >= Duration::from_secs(3) || forced {
                 last_sock_poll = Instant::now();
                 cached_sockets = collect_socket_briefs(&pid_name_map);
             }
 
+            let ext_dump = ext_sensors
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let thermal_power = build_thermal_power(
+                cpu_total_pct,
+                logical_cores,
+                cached_gpu.util_pct,
+                cached_gpu.temp_c,
+                cached_gpu.fan_pct,
+                cached_gpu.power_w,
+                &ext_dump,
+                session_wh,
+                dt_secs,
+            );
+            session_wh = thermal_power.session_wh;
+
             let ram_pct = if ram_total_gb > 0.0 {
                 ((ram_used_gb / ram_total_gb) * 100.0) as f32
+            } else {
+                0.0
+            };
+            let gpu_vram_pct = if cached_gpu.vram_total_mb > 0.0 {
+                ((cached_gpu.vram_used_mb / cached_gpu.vram_total_mb) * 100.0).clamp(0.0, 100.0) as f32
             } else {
                 0.0
             };
@@ -2119,6 +2210,10 @@ pub fn spawn_monitor_worker(
                 net_rx_kbs,
                 net_tx_kbs,
                 gpu_pct: cached_gpu.util_pct,
+                gpu_vram_pct,
+                total_watts: thermal_power.total_watts,
+                gpu_temp_c: thermal_power.gpu_temp_c.unwrap_or(0.0),
+                cpu_temp_c: thermal_power.cpu_temp_c,
             };
 
             let snap = MonitorSnapshot {
@@ -2141,6 +2236,7 @@ pub fn spawn_monitor_worker(
                 net_rx_kbs,
                 net_tx_kbs,
                 gpu: cached_gpu.clone(),
+                thermal_power,
                 disks: disk_list,
                 networks: net_list,
                 processes,
@@ -2160,16 +2256,20 @@ pub fn spawn_monitor_worker(
                     }
                 }
 
-                // Per-process rolling sparklines
+                // Per-process rolling sparklines (CPU %, RAM MB, GPU %)
                 let mut alive_pids: HashMap<u32, ()> = HashMap::new();
                 for p in &snap.processes {
                     alive_pids.insert(p.pid, ());
-                    if p.cpu_pct >= 0.2 || p.memory_mb >= 40.0 || st.proc_history.contains_key(&p.pid) {
+                    if p.cpu_pct >= 0.2
+                        || p.gpu_pct >= 0.2
+                        || p.memory_mb >= 40.0
+                        || st.proc_history.contains_key(&p.pid)
+                    {
                         let entry = st
                             .proc_history
                             .entry(p.pid)
                             .or_insert_with(|| VecDeque::with_capacity(MAX_PROC_HISTORY + 1));
-                        entry.push_back((p.cpu_pct, p.memory_mb));
+                        entry.push_back((p.cpu_pct, p.memory_mb, p.gpu_pct));
                         while entry.len() > MAX_PROC_HISTORY {
                             entry.pop_front();
                         }
@@ -2308,7 +2408,7 @@ pub fn kill_process_tree(root_pid: u32, all_procs: &[ProcessEntry]) -> Result<us
 fn query_nvidia_smi() -> Option<GpuMetrics> {
     let out = Command::new("nvidia-smi")
         .args([
-            "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+            "--query-gpu=name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,fan.speed,power.draw,power.limit,clocks.gr,clocks.mem,driver_version,pcie.link.gen.current,pcie.link.width.current",
             "--format=csv,noheader,nounits",
         ])
         .creation_flags(CREATE_NO_WINDOW)
@@ -2320,16 +2420,33 @@ fn query_nvidia_smi() -> Option<GpuMetrics> {
     let text = String::from_utf8_lossy(&out.stdout);
     let line = text.lines().next()?.trim();
     let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-    if parts.len() < 6 {
+    if parts.len() < 14 {
         return None;
     }
+    let driver = parts[11].trim();
     Some(GpuMetrics {
         name: parts[0].to_string(),
         util_pct: parts[1].parse::<f32>().unwrap_or(0.0).clamp(0.0, 100.0),
-        vram_used_mb: parts[2].parse::<f64>().unwrap_or(0.0),
-        vram_total_mb: parts[3].parse::<f64>().unwrap_or(0.0),
-        temp_c: parts[4].parse::<f32>().ok(),
-        power_w: parts[5].parse::<f32>().ok(),
+        mem_ctrl_pct: parts[2].parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0)),
+        vram_used_mb: parts[3].parse::<f64>().unwrap_or(0.0),
+        vram_total_mb: parts[4].parse::<f64>().unwrap_or(0.0),
+        temp_c: parts[5].parse::<f32>().ok(),
+        fan_pct: parts[6].parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0)),
+        power_w: parts[7].parse::<f32>().ok(),
+        power_limit_w: parts[8].parse::<f32>().ok(),
+        clock_core_mhz: parts[9].parse::<u32>().ok(),
+        clock_mem_mhz: parts[10].parse::<u32>().ok(),
+        driver_version: if driver.is_empty() || driver.eq_ignore_ascii_case("[N/A]") {
+            None
+        } else {
+            Some(driver.to_string())
+        },
+        pcie_gen: parts[12].parse::<u8>().ok(),
+        pcie_width: parts[13].parse::<u8>().ok(),
+        engine_3d_pct: 0.0,
+        engine_copy_pct: 0.0,
+        engine_decode_pct: 0.0,
+        engine_encode_pct: 0.0,
         live_telemetry: true,
     })
 }

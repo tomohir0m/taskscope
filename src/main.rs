@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod chassis;
 mod freeze;
+mod hardware;
 mod monitor;
 mod store;
 mod theme;

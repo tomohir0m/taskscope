@@ -34,11 +34,47 @@ impl Language {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChassisFormFactor {
+    DesktopAtx,
+    Laptop,
+}
+
+impl Default for ChassisFormFactor {
+    fn default() -> Self {
+        Self::DesktopAtx
+    }
+}
+
+impl ChassisFormFactor {
+    pub fn label(&self, ja: bool) -> &'static str {
+        if ja {
+            match self {
+                Self::DesktopAtx => "デスクトップ PC (ATX)",
+                Self::Laptop => "ノート PC (Laptop)",
+            }
+        } else {
+            match self {
+                Self::DesktopAtx => "DESKTOP ATX",
+                Self::Laptop => "LAPTOP",
+            }
+        }
+    }
+
+    pub fn all() -> &'static [ChassisFormFactor] {
+        &[Self::DesktopAtx, Self::Laptop]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PerfVizMode {
     Overview,
     Cores,
     Memory,
-    GpuIo,
+    #[serde(alias = "GpuIo")]
+    Gpu,
+    Io,
+    ThermalsPower,
+    Chassis,
 }
 
 impl PerfVizMode {
@@ -48,14 +84,20 @@ impl PerfVizMode {
                 Self::Overview => "01 概要",
                 Self::Cores => "02 コア別",
                 Self::Memory => "03 メモリ",
-                Self::GpuIo => "04 GPU・I/O",
+                Self::Gpu => "04 GPU",
+                Self::Io => "05 I/O",
+                Self::ThermalsPower => "06 温度・電力",
+                Self::Chassis => "07 PC内部図",
             }
         } else {
             match self {
                 Self::Overview => "01 OVERVIEW",
                 Self::Cores => "02 CORES",
                 Self::Memory => "03 MEMORY",
-                Self::GpuIo => "04 GPU / IO",
+                Self::Gpu => "04 GPU",
+                Self::Io => "05 I/O",
+                Self::ThermalsPower => "06 THERMALS & PWR",
+                Self::Chassis => "07 PC CHASSIS",
             }
         }
     }
@@ -65,12 +107,23 @@ impl PerfVizMode {
             Self::Overview => "OVERVIEW",
             Self::Cores => "CORES",
             Self::Memory => "MEMORY",
-            Self::GpuIo => "GPU",
+            Self::Gpu => "GPU",
+            Self::Io => "I/O",
+            Self::ThermalsPower => "THERMALS & POWER",
+            Self::Chassis => "CHASSIS X-RAY",
         }
     }
 
     pub fn all() -> &'static [PerfVizMode] {
-        &[Self::Overview, Self::Cores, Self::Memory, Self::GpuIo]
+        &[
+            Self::Overview,
+            Self::Cores,
+            Self::Memory,
+            Self::Gpu,
+            Self::Io,
+            Self::ThermalsPower,
+            Self::Chassis,
+        ]
     }
 }
 
@@ -133,6 +186,10 @@ fn default_freeze_threshold_ms() -> u64 {
     80
 }
 
+fn default_electricity_yen_per_kwh() -> f32 {
+    31.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -150,6 +207,10 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default = "default_freeze_threshold_ms")]
     pub freeze_threshold_ms: u64,
+    #[serde(default = "default_electricity_yen_per_kwh")]
+    pub electricity_yen_per_kwh: f32,
+    #[serde(default)]
+    pub chassis_form: ChassisFormFactor,
 }
 
 impl Default for AppSettings {
@@ -167,6 +228,8 @@ impl Default for AppSettings {
             ram_alert_pct: 88.0,
             auto_check_updates: true,
             freeze_threshold_ms: 80,
+            electricity_yen_per_kwh: 31.0,
+            chassis_form: ChassisFormFactor::DesktopAtx,
         }
     }
 }

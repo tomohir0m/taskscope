@@ -1,3 +1,4 @@
+use crate::chassis::ChassisPart;
 use crate::freeze::{
     format_freeze_report, scan_driver_event_logs, spawn_freeze_watcher, FreezeEvent, FreezeShared,
 };
@@ -12,7 +13,7 @@ use crate::monitor::{
     MonitorShared, MonitorSnapshot, PickedWindowInfo, ProcessEntry, ProcessExtraDetails,
     ProcessPriority, WakeLockReport,
 };
-use crate::store::{Language, PerfVizMode, PersistedStore, RefreshRate};
+use crate::store::{ChassisFormFactor, Language, PerfVizMode, PersistedStore, RefreshRate};
 use crate::theme::{
     action_btn, adaptive_section_frame, apply_fonts, apply_theme, catalog_row, compact_btn,
     danger_btn, draw_nav_icon, heat_tint, paint_stage_backdrop, rule, toggle_btn, typo_switch,
@@ -141,6 +142,7 @@ enum ProcViewMode {
 enum ProcFilter {
     All,
     ActiveCpu,
+    ActiveGpu,
     HighMem,
     Pinned,
 }
@@ -150,6 +152,7 @@ enum SortCol {
     Name,
     Pid,
     Cpu,
+    Gpu,
     Memory,
     Disk,
 }
@@ -199,6 +202,7 @@ struct DisplayRow {
     is_expanded: bool,
     child_count: usize,
     cpu_pct: f32,
+    gpu_pct: f32,
     memory_mb: f64,
     disk_kbs: f64,
     is_pinned: bool,
@@ -233,9 +237,10 @@ pub struct TaskscopeApp {
     picker_runtime: Arc<Mutex<PickerRuntime>>,
     modified_windows: HashMap<isize, ModifiedWindowEntry>,
 
-    // Diagnostics tab state
+    // Diagnostics & Performance state
     diag_tab: DiagSubTab,
     selected_freeze_id: Option<u64>,
+    selected_chassis_part: Option<ChassisPart>,
     spike_metric: SpikeMetric,
     selected_spike_idx: Option<usize>,
     lifecycle_filter: LifecycleFilter,
@@ -321,6 +326,7 @@ impl TaskscopeApp {
             modified_windows: HashMap::new(),
             diag_tab: DiagSubTab::Freeze,
             selected_freeze_id: None,
+            selected_chassis_part: None,
             spike_metric: SpikeMetric::Cpu,
             selected_spike_idx: None,
             lifecycle_filter: LifecycleFilter::All,
@@ -789,6 +795,7 @@ impl TaskscopeApp {
                 match self.proc_filter {
                     ProcFilter::All => true,
                     ProcFilter::ActiveCpu => pr.cpu_pct >= 0.3,
+                    ProcFilter::ActiveGpu => pr.gpu_pct >= 0.3 || pr.gpu_mem_mb >= 5.0,
                     ProcFilter::HighMem => pr.memory_mb >= 100.0,
                     ProcFilter::Pinned => self.store.pinned_names.contains(&pr.name.to_lowercase()),
                 }
@@ -811,6 +818,7 @@ impl TaskscopeApp {
                         is_expanded: false,
                         child_count: 1,
                         cpu_pct: pr.cpu_pct,
+                        gpu_pct: pr.gpu_pct,
                         memory_mb: pr.memory_mb,
                         disk_kbs: pr.disk_read_kbs + pr.disk_write_kbs,
                         is_pinned: self.store.pinned_names.contains(&pr.name.to_lowercase()),
@@ -826,15 +834,16 @@ impl TaskscopeApp {
                 for pr in filtered {
                     groups.entry(pr.name.to_lowercase()).or_default().push(pr);
                 }
-                let mut gvec: Vec<(String, String, Vec<&ProcessEntry>, f32, f64, f64)> = groups
+                let mut gvec: Vec<(String, String, Vec<&ProcessEntry>, f32, f32, f64, f64)> = groups
                     .into_iter()
                     .map(|(key, mut items)| {
                         self.sort_proc_refs(&mut items);
                         let disp_name = items[0].name.clone();
                         let cpu: f32 = items.iter().map(|i| i.cpu_pct).sum();
+                        let gpu: f32 = items.iter().map(|i| i.gpu_pct).sum::<f32>().min(100.0);
                         let mem: f64 = items.iter().map(|i| i.memory_mb).sum();
                         let disk: f64 = items.iter().map(|i| i.disk_read_kbs + i.disk_write_kbs).sum();
-                        (key, disp_name, items, cpu, mem, disk)
+                        (key, disp_name, items, cpu, gpu, mem, disk)
                     })
                     .collect();
 
@@ -845,8 +854,9 @@ impl TaskscopeApp {
                         SortCol::Name => a.0.cmp(&b.0),
                         SortCol::Pid => a.2[0].pid.cmp(&b.2[0].pid),
                         SortCol::Cpu => a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal),
-                        SortCol::Memory => a.4.partial_cmp(&b.4).unwrap_or(std::cmp::Ordering::Equal),
-                        SortCol::Disk => a.5.partial_cmp(&b.5).unwrap_or(std::cmp::Ordering::Equal),
+                        SortCol::Gpu => a.4.partial_cmp(&b.4).unwrap_or(std::cmp::Ordering::Equal),
+                        SortCol::Memory => a.5.partial_cmp(&b.5).unwrap_or(std::cmp::Ordering::Equal),
+                        SortCol::Disk => a.6.partial_cmp(&b.6).unwrap_or(std::cmp::Ordering::Equal),
                     };
                     pin_b
                         .cmp(&pin_a)
@@ -856,7 +866,7 @@ impl TaskscopeApp {
                 });
 
                 let mut rows = Vec::new();
-                for (key, disp_name, items, cpu, mem, disk) in gvec {
+                for (key, disp_name, items, cpu, gpu, mem, disk) in gvec {
                     let count = items.len();
                     let rep_pid = items[0].pid;
                     let is_pinned = self.store.pinned_names.contains(&key);
@@ -872,6 +882,7 @@ impl TaskscopeApp {
                         is_expanded: expanded,
                         child_count: count,
                         cpu_pct: cpu,
+                        gpu_pct: gpu,
                         memory_mb: mem,
                         disk_kbs: disk,
                         is_pinned,
@@ -893,6 +904,7 @@ impl TaskscopeApp {
                                 is_expanded: false,
                                 child_count: 1,
                                 cpu_pct: child.cpu_pct,
+                                gpu_pct: child.gpu_pct,
                                 memory_mb: child.memory_mb,
                                 disk_kbs: child.disk_read_kbs + child.disk_write_kbs,
                                 is_pinned,
@@ -920,21 +932,28 @@ impl TaskscopeApp {
                 }
 
                 // Sort roots by subtree aggregate so busy process trees float cleanly to the top
-                let mut sub_cache: HashMap<u32, (f32, f64, f64, usize)> = HashMap::new();
+                let mut sub_cache: HashMap<u32, (f32, f32, f64, f64, usize)> = HashMap::new();
                 for &r in &roots {
                     Self::compute_subtree_stats(r, &children, &mut sub_cache, &mut HashSet::new());
                 }
                 roots.sort_by(|a, b| {
                     let pa = self.store.pinned_names.contains(&a.name.to_lowercase());
                     let pb = self.store.pinned_names.contains(&b.name.to_lowercase());
-                    let sa = sub_cache.get(&a.pid).copied().unwrap_or((a.cpu_pct, a.memory_mb, a.disk_read_kbs + a.disk_write_kbs, 0));
-                    let sb = sub_cache.get(&b.pid).copied().unwrap_or((b.cpu_pct, b.memory_mb, b.disk_read_kbs + b.disk_write_kbs, 0));
+                    let sa = sub_cache
+                        .get(&a.pid)
+                        .copied()
+                        .unwrap_or((a.cpu_pct, a.gpu_pct, a.memory_mb, a.disk_read_kbs + a.disk_write_kbs, 0));
+                    let sb = sub_cache
+                        .get(&b.pid)
+                        .copied()
+                        .unwrap_or((b.cpu_pct, b.gpu_pct, b.memory_mb, b.disk_read_kbs + b.disk_write_kbs, 0));
                     let ord = match self.sort_col {
                         SortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
                         SortCol::Pid => a.pid.cmp(&b.pid),
                         SortCol::Cpu => sa.0.partial_cmp(&sb.0).unwrap_or(std::cmp::Ordering::Equal),
-                        SortCol::Memory => sa.1.partial_cmp(&sb.1).unwrap_or(std::cmp::Ordering::Equal),
-                        SortCol::Disk => sa.2.partial_cmp(&sb.2).unwrap_or(std::cmp::Ordering::Equal),
+                        SortCol::Gpu => sa.1.partial_cmp(&sb.1).unwrap_or(std::cmp::Ordering::Equal),
+                        SortCol::Memory => sa.2.partial_cmp(&sb.2).unwrap_or(std::cmp::Ordering::Equal),
+                        SortCol::Disk => sa.3.partial_cmp(&sb.3).unwrap_or(std::cmp::Ordering::Equal),
                     };
                     pb.cmp(&pa)
                         .then_with(|| if self.sort_desc { ord.reverse() } else { ord })
@@ -967,30 +986,38 @@ impl TaskscopeApp {
     fn compute_subtree_stats(
         proc_: &ProcessEntry,
         children: &HashMap<u32, Vec<&ProcessEntry>>,
-        cache: &mut HashMap<u32, (f32, f64, f64, usize)>,
+        cache: &mut HashMap<u32, (f32, f32, f64, f64, usize)>,
         visiting: &mut HashSet<u32>,
-    ) -> (f32, f64, f64, usize) {
+    ) -> (f32, f32, f64, f64, usize) {
         if let Some(&v) = cache.get(&proc_.pid) {
             return v;
         }
         if !visiting.insert(proc_.pid) {
-            return (proc_.cpu_pct, proc_.memory_mb, proc_.disk_read_kbs + proc_.disk_write_kbs, 0);
+            return (
+                proc_.cpu_pct,
+                proc_.gpu_pct,
+                proc_.memory_mb,
+                proc_.disk_read_kbs + proc_.disk_write_kbs,
+                0,
+            );
         }
         let mut cpu = proc_.cpu_pct;
+        let mut gpu = proc_.gpu_pct;
         let mut mem = proc_.memory_mb;
         let mut disk = proc_.disk_read_kbs + proc_.disk_write_kbs;
         let mut desc = 0usize;
         if let Some(kids) = children.get(&proc_.pid) {
             for &k in kids {
-                let (kc, km, kd, kdesc) = Self::compute_subtree_stats(k, children, cache, visiting);
+                let (kc, kg, km, kd, kdesc) = Self::compute_subtree_stats(k, children, cache, visiting);
                 cpu += kc;
+                gpu = (gpu + kg).min(100.0);
                 mem += km;
                 disk += kd;
                 desc += 1 + kdesc;
             }
         }
         visiting.remove(&proc_.pid);
-        let res = (cpu, mem, disk, desc);
+        let res = (cpu, gpu, mem, disk, desc);
         cache.insert(proc_.pid, res);
         res
     }
@@ -1003,7 +1030,7 @@ impl TaskscopeApp {
         is_last_sibling: bool,
         ancestor_continues: &mut Vec<bool>,
         children: &HashMap<u32, Vec<&ProcessEntry>>,
-        sub_cache: &HashMap<u32, (f32, f64, f64, usize)>,
+        sub_cache: &HashMap<u32, (f32, f32, f64, f64, usize)>,
         suspended: &HashMap<u32, bool>,
         visited: &mut HashSet<u32>,
         out: &mut Vec<DisplayRow>,
@@ -1014,7 +1041,7 @@ impl TaskscopeApp {
         let kids_opt = children.get(&proc_.pid).filter(|v| !v.is_empty());
         let has_children = kids_opt.is_some();
         let is_expanded = has_children && !self.collapsed_tree_pids.contains(&proc_.pid);
-        let desc_count = sub_cache.get(&proc_.pid).map(|x| x.3).unwrap_or(0);
+        let desc_count = sub_cache.get(&proc_.pid).map(|x| x.4).unwrap_or(0);
 
         out.push(DisplayRow {
             pid: proc_.pid,
@@ -1027,6 +1054,7 @@ impl TaskscopeApp {
             is_expanded,
             child_count: desc_count,
             cpu_pct: proc_.cpu_pct,
+            gpu_pct: proc_.gpu_pct,
             memory_mb: proc_.memory_mb,
             disk_kbs: proc_.disk_read_kbs + proc_.disk_write_kbs,
             is_pinned: self.store.pinned_names.contains(&proc_.name.to_lowercase()),
@@ -1071,6 +1099,7 @@ impl TaskscopeApp {
                 SortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
                 SortCol::Pid => a.pid.cmp(&b.pid),
                 SortCol::Cpu => a.cpu_pct.partial_cmp(&b.cpu_pct).unwrap_or(std::cmp::Ordering::Equal),
+                SortCol::Gpu => a.gpu_pct.partial_cmp(&b.gpu_pct).unwrap_or(std::cmp::Ordering::Equal),
                 SortCol::Memory => a.memory_mb.partial_cmp(&b.memory_mb).unwrap_or(std::cmp::Ordering::Equal),
                 SortCol::Disk => (a.disk_read_kbs + a.disk_write_kbs)
                     .partial_cmp(&(b.disk_read_kbs + b.disk_write_kbs))
@@ -1797,12 +1826,13 @@ impl TaskscopeApp {
             0.0
         };
 
-        let kpi_gap = 8.0_f32;
-        let kpi_w = (ui.available_width() - kpi_gap * 3.0) / 4.0;
+        let kpi_gap = 7.0_f32;
+        let kpi_w = (ui.available_width() - kpi_gap * 4.0) / 5.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = kpi_gap;
             kpi_metric(ui, kpi_w, "CPU", &format!("{:.1}%", snap.cpu_total_pct), snap.cpu_total_pct / 100.0, p);
             kpi_metric(ui, kpi_w, if ja { "メモリ" } else { "MEMORY" }, &format!("{:.1} GB", snap.ram_used_gb), ram_pct / 100.0, p);
+            kpi_metric(ui, kpi_w, "GPU", &format!("{:.0}%", snap.gpu.util_pct), snap.gpu.util_pct / 100.0, p);
             kpi_metric(
                 ui,
                 kpi_w,
@@ -1867,6 +1897,7 @@ impl TaskscopeApp {
             for (lbl_ja, lbl_en, pf) in [
                 ("すべて", "ALL", ProcFilter::All),
                 ("稼働中", "ACTIVE", ProcFilter::ActiveCpu),
+                ("GPU稼働", "GPU+", ProcFilter::ActiveGpu),
                 ("高メモリ", "MEM+", ProcFilter::HighMem),
                 ("ピン留め", "PINNED", ProcFilter::Pinned),
             ] {
@@ -1999,11 +2030,12 @@ impl TaskscopeApp {
             .inner_margin(egui::Margin::same(1.0))
             .show(ui, |ui| {
                 let avail_w = ui.available_width();
-                let col_disk_w = 82.0_f32;
-                let col_mem_w = 90.0_f32;
-                let col_cpu_w = 70.0_f32;
-                let col_pid_w = 64.0_f32;
-                let col_name_w = (avail_w - col_pid_w - col_cpu_w - col_mem_w - col_disk_w).max(110.0);
+                let col_disk_w = 76.0_f32;
+                let col_mem_w = 84.0_f32;
+                let col_gpu_w = 60.0_f32;
+                let col_cpu_w = 62.0_f32;
+                let col_pid_w = 58.0_f32;
+                let col_name_w = (avail_w - col_pid_w - col_cpu_w - col_gpu_w - col_mem_w - col_disk_w).max(105.0);
 
                 // Sticky Elevated Table Header Bar with Vertical Column Dividers
                 let inner_r = (p.card_radius - 1.0).max(0.0);
@@ -2026,7 +2058,8 @@ impl TaskscopeApp {
                     hdr_rect.min.x + col_name_w,
                     hdr_rect.min.x + col_name_w + col_pid_w,
                     hdr_rect.min.x + col_name_w + col_pid_w + col_cpu_w,
-                    hdr_rect.min.x + col_name_w + col_pid_w + col_cpu_w + col_mem_w,
+                    hdr_rect.min.x + col_name_w + col_pid_w + col_cpu_w + col_gpu_w,
+                    hdr_rect.min.x + col_name_w + col_pid_w + col_cpu_w + col_gpu_w + col_mem_w,
                 ];
                 for &vx in &col_xs {
                     hp.line_segment(
@@ -2045,6 +2078,7 @@ impl TaskscopeApp {
                 sort_header(&mut hdr_ui, if ja { "プロセス名" } else { "PROCESS" }, col_name_w, 30.0, false, SortCol::Name, &mut self.sort_col, &mut self.sort_desc, p);
                 sort_header(&mut hdr_ui, "PID", col_pid_w, 30.0, true, SortCol::Pid, &mut self.sort_col, &mut self.sort_desc, p);
                 sort_header(&mut hdr_ui, "CPU", col_cpu_w, 30.0, true, SortCol::Cpu, &mut self.sort_col, &mut self.sort_desc, p);
+                sort_header(&mut hdr_ui, "GPU", col_gpu_w, 30.0, true, SortCol::Gpu, &mut self.sort_col, &mut self.sort_desc, p);
                 sort_header(&mut hdr_ui, if ja { "メモリ" } else { "MEMORY" }, col_mem_w, 30.0, true, SortCol::Memory, &mut self.sort_col, &mut self.sort_desc, p);
                 sort_header(&mut hdr_ui, if ja { "ディスク" } else { "DISK" }, col_disk_w, 30.0, true, SortCol::Disk, &mut self.sort_col, &mut self.sort_desc, p);
 
@@ -2070,7 +2104,8 @@ impl TaskscopeApp {
                             let x_name = rect.min.x;
                             let x_pid = x_name + col_name_w;
                             let x_cpu = x_pid + col_pid_w;
-                            let x_mem = x_cpu + col_cpu_w;
+                            let x_gpu = x_cpu + col_cpu_w;
+                            let x_mem = x_gpu + col_gpu_w;
                             let x_disk = x_mem + col_mem_w;
 
                             // Base row fill (zebra stripe / expanded group tint / hover / neutral selected)
@@ -2096,9 +2131,17 @@ impl TaskscopeApp {
                                 let cpu_tint = heat_tint((row.cpu_pct / 45.0).min(1.0), p);
                                 if cpu_tint != Color32::TRANSPARENT {
                                     painter.rect_filled(
-                                        Rect::from_min_max(Pos2::new(x_cpu + 1.0, rect.min.y), Pos2::new(x_mem, rect.max.y - 1.0)),
+                                        Rect::from_min_max(Pos2::new(x_cpu + 1.0, rect.min.y), Pos2::new(x_gpu, rect.max.y - 1.0)),
                                         Rounding::ZERO,
                                         cpu_tint,
+                                    );
+                                }
+                                let gpu_tint = heat_tint((row.gpu_pct / 50.0).min(1.0), p);
+                                if gpu_tint != Color32::TRANSPARENT {
+                                    painter.rect_filled(
+                                        Rect::from_min_max(Pos2::new(x_gpu + 1.0, rect.min.y), Pos2::new(x_mem, rect.max.y - 1.0)),
+                                        Rounding::ZERO,
+                                        gpu_tint,
                                     );
                                 }
                                 let mem_tint = heat_tint(((row.memory_mb / total_ram_mb) * 5.5).min(1.0) as f32, p);
@@ -2112,7 +2155,7 @@ impl TaskscopeApp {
                             }
 
                             // Subtle vertical column dividers inside every table row
-                            for &vx in &[x_pid, x_cpu, x_mem, x_disk] {
+                            for &vx in &[x_pid, x_cpu, x_gpu, x_mem, x_disk] {
                                 painter.line_segment(
                                     [Pos2::new(vx, rect.min.y), Pos2::new(vx, rect.max.y)],
                                     Stroke::new(0.8_f32, vdiv_col),
@@ -2248,11 +2291,22 @@ impl TaskscopeApp {
                                 fg_dim,
                             );
                             painter.text(
-                                Pos2::new(x_mem - 8.0, cy),
+                                Pos2::new(x_gpu - 8.0, cy),
                                 Align2::RIGHT_CENTER,
                                 format!("{:.1}%", row.cpu_pct),
                                 FontId::monospace(10.5),
                                 if row.cpu_pct >= 12.0 { fg_main } else { fg_sub },
+                            );
+                            painter.text(
+                                Pos2::new(x_mem - 8.0, cy),
+                                Align2::RIGHT_CENTER,
+                                if row.gpu_pct >= 0.1 {
+                                    format!("{:.1}%", row.gpu_pct)
+                                } else {
+                                    "0.0%".into()
+                                },
+                                FontId::monospace(10.5),
+                                if row.gpu_pct >= 15.0 { fg_main } else if row.gpu_pct >= 0.5 { fg_sub } else { fg_dim },
                             );
                             painter.text(
                                 Pos2::new(x_disk - 8.0, cy),
@@ -2553,16 +2607,17 @@ impl TaskscopeApp {
 
         ui.add_space(10.0);
 
-        // Live Per-Process Sparklines
-        let (cpu_vals, mem_vals): (Vec<f32>, Vec<f32>) = {
+        // Live Per-Process Sparklines (CPU, Memory, GPU)
+        let (cpu_vals, mem_vals, gpu_vals): (Vec<f32>, Vec<f32>, Vec<f32>) = {
             let st = self.shared.lock().unwrap();
             if let Some(dq) = st.proc_history.get(&pid) {
                 (
-                    dq.iter().map(|&(c, _)| c).collect(),
-                    dq.iter().map(|&(_, m)| m as f32).collect(),
+                    dq.iter().map(|&(c, _, _)| c).collect(),
+                    dq.iter().map(|&(_, m, _)| m as f32).collect(),
+                    dq.iter().map(|&(_, _, g)| g).collect(),
                 )
             } else {
-                (vec![proc_.cpu_pct], vec![proc_.memory_mb as f32])
+                (vec![proc_.cpu_pct], vec![proc_.memory_mb as f32], vec![proc_.gpu_pct])
             }
         };
         let max_mem_v = mem_vals.iter().copied().fold(64.0_f32, f32::max);
@@ -2570,6 +2625,15 @@ impl TaskscopeApp {
         adaptive_section_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             draw_mini_sparkline(ui, if ja { "CPU 推移" } else { "CPU" }, &format!("{:.1}%", proc_.cpu_pct), &cpu_vals, 100.0, p);
+            ui.add_space(8.0);
+            draw_mini_sparkline(
+                ui,
+                if ja { "GPU 推移" } else { "GPU" },
+                &format!("{:.1}% · VRAM {:.0} MB", proc_.gpu_pct, proc_.gpu_mem_mb),
+                &gpu_vals,
+                100.0,
+                p,
+            );
             ui.add_space(8.0);
             draw_mini_sparkline(ui, if ja { "メモリ推移" } else { "MEMORY" }, &format!("{:.1} MB", proc_.memory_mb), &mem_vals, max_mem_v * 1.15, p);
         });
@@ -2682,6 +2746,13 @@ impl TaskscopeApp {
             }
             catalog_row(
                 ui,
+                "GPU",
+                &format!("{:.1}%  (専用 VRAM {:.1} MB)", proc_.gpu_pct, proc_.gpu_mem_mb),
+                false,
+                p,
+            );
+            catalog_row(
+                ui,
                 if ja { "メモリ" } else { "MEMORY" },
                 &format!("{:.1} MB  (仮想 {:.0} MB)", proc_.memory_mb, proc_.virtual_mb),
                 false,
@@ -2778,6 +2849,8 @@ impl TaskscopeApp {
         p: &Palette,
     ) {
         let ja = self.ja();
+        let mode = self.store.settings.perf_mode;
+
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -2795,19 +2868,45 @@ impl TaskscopeApp {
                 if action_btn(ui, "JSON", false, p) {
                     self.export_json_snapshot();
                 }
+                if mode == PerfVizMode::Chassis {
+                    ui.add_space(6.0);
+                    for &ff in ChassisFormFactor::all().iter().rev() {
+                        if toggle_btn(ui, ff.label(ja), self.store.settings.chassis_form == ff, p) {
+                            self.store.settings.chassis_form = ff;
+                            self.selected_chassis_part = None;
+                            self.store.save();
+                        }
+                    }
+                } else if mode == PerfVizMode::ThermalsPower {
+                    ui.add_space(6.0);
+                    for rate in [40.0_f32, 36.0, 31.0, 27.0] {
+                        let active = (self.store.settings.electricity_yen_per_kwh - rate).abs() < 0.5;
+                        if toggle_btn(ui, &format!("{:.0}円", rate), active, p) {
+                            self.store.settings.electricity_yen_per_kwh = rate;
+                            self.store.save();
+                        }
+                    }
+                    ui.label(
+                        RichText::new(if ja { "電気代単価/kWh:" } else { "RATE/kWh:" })
+                            .size(10.0)
+                            .color(p.ink_dim),
+                    );
+                }
             });
         });
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
 
-        let mode = self.store.settings.perf_mode;
-        let plate_h = (ui.available_height() - 40.0).max(280.0);
+        let plate_h = (ui.available_height() - 44.0).max(280.0);
         let inter = draw_perf_plate(
             ui,
             snap,
             history,
             core_history,
             mode,
+            self.store.settings.chassis_form,
+            self.selected_chassis_part,
+            self.store.settings.electricity_yen_per_kwh,
             ja,
             Vec2::new(ui.available_width(), plate_h),
             p,
@@ -2818,24 +2917,121 @@ impl TaskscopeApp {
             self.tab = ActiveTab::Processes;
             self.notify(format!("PID {} を表示しています", pid));
         }
+        if let Some(part) = inter.clicked_chassis_part {
+            self.selected_chassis_part = Some(part);
+        }
 
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
             for &m in PerfVizMode::all() {
                 if typo_switch(ui, m.label(ja), mode == m, p) && mode != m {
                     self.store.settings.perf_mode = m;
                     self.store.save();
                 }
-                ui.add_space(6.0);
+                ui.add_space(4.0);
             }
         });
     }
 
-    fn render_performance_inspector(&self, ui: &mut egui::Ui, snap: &MonitorSnapshot, p: &Palette) {
+    fn render_performance_inspector(&mut self, ui: &mut egui::Ui, snap: &MonitorSnapshot, p: &Palette) {
         let ja = self.ja();
+        let mode = self.store.settings.perf_mode;
+        let gpu = &snap.gpu;
+        let tp = &snap.thermal_power;
+        let rate = self.store.settings.electricity_yen_per_kwh;
+        let yen_h = (tp.total_watts as f64 / 1000.0) * rate as f64;
+
+        // Contextual Selected Part Card when in PC Chassis Cutaway mode
+        if mode == PerfVizMode::Chassis {
+            adaptive_section_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                section_heading(
+                    ui,
+                    "00 / CHASSIS INSPECTOR",
+                    if ja { "内部パーツ詳細（図のパーツをクリック）" } else { "Selected Chassis Part" },
+                    p,
+                );
+                ui.add_space(6.0);
+                rule(ui, p);
+                if let Some(part) = self.selected_chassis_part {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(part.label(ja)).size(13.5).strong().color(p.accent));
+                        if let Some(target) = part.target_perf_mode() {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if compact_btn(ui, if ja { "詳細タブへ →" } else { "OPEN VIEW →" }, p) {
+                                    self.store.settings.perf_mode = target;
+                                    self.store.save();
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(4.0);
+                    match part {
+                        ChassisPart::Cpu => {
+                            catalog_row(ui, "CPU", &snap.cpu_brand, false, p);
+                            catalog_row(ui, if ja { "使用率 / 周波数" } else { "LOAD / CLK" }, &format!("{:.1}% · {} MHz", snap.cpu_total_pct, snap.cpu_freq_mhz), false, p);
+                            catalog_row(ui, if ja { "温度 / ファン" } else { "TEMP / FAN" }, &format!("{:.1}°C · {} RPM", tp.cpu_temp_c, tp.cpu_fan_rpm), false, p);
+                            catalog_row(ui, if ja { "電力" } else { "POWER" }, &format!("{:.1} W", tp.cpu_watts), false, p);
+                        }
+                        ChassisPart::Gpu => {
+                            catalog_row(ui, "GPU", &gpu.name, false, p);
+                            catalog_row(ui, if ja { "使用率 / VRAM" } else { "LOAD / VRAM" }, &format!("{:.0}% · {:.0}/{:.0} MB", gpu.util_pct, gpu.vram_used_mb, gpu.vram_total_mb), false, p);
+                            catalog_row(ui, if ja { "温度 / ファン" } else { "TEMP / FAN" }, &format!("{}°C · {}%", gpu.temp_c.map(|v| format!("{:.0}", v)).unwrap_or_else(|| "—".into()), gpu.fan_pct.map(|v| format!("{:.0}", v)).unwrap_or_else(|| "—".into())), false, p);
+                            catalog_row(ui, if ja { "電力 / クロック" } else { "PWR / CLK" }, &format!("{:.0}W · {} MHz", tp.gpu_watts, gpu.clock_core_mhz.map(|c| c.to_string()).unwrap_or_else(|| "—".into())), false, p);
+                        }
+                        ChassisPart::Ram => {
+                            let pct = if snap.ram_total_gb > 0.0 { snap.ram_used_gb / snap.ram_total_gb * 100.0 } else { 0.0 };
+                            catalog_row(ui, if ja { "物理メモリ" } else { "PHYSICAL" }, &format!("{:.2} / {:.2} GB ({:.1}%)", snap.ram_used_gb, snap.ram_total_gb, pct), false, p);
+                            catalog_row(ui, if ja { "空き容量" } else { "AVAILABLE" }, &format!("{:.2} GB", (snap.ram_total_gb - snap.ram_used_gb).max(0.0)), false, p);
+                            catalog_row(ui, if ja { "スワップ" } else { "SWAP" }, &format!("{:.2} / {:.2} GB", snap.swap_used_gb, snap.swap_total_gb), false, p);
+                        }
+                        ChassisPart::Storage => {
+                            catalog_row(ui, if ja { "読込 / 書込" } else { "READ / WRITE" }, &format!("{} / {}", format_rate_kbs(snap.disk_read_kbs), format_rate_kbs(snap.disk_write_kbs)), false, p);
+                            if let Some(st) = tp.ssd_temp_c {
+                                catalog_row(ui, if ja { "SSD 温度" } else { "SSD TEMP" }, &format!("{:.0}°C", st), false, p);
+                            }
+                            for d in snap.disks.iter().take(3) {
+                                catalog_row(ui, &d.mount, &format!("{:.0} / {:.0} GB ({})", d.used_gb, d.total_gb, d.fs), false, p);
+                            }
+                        }
+                        ChassisPart::Psu | ChassisPart::Battery => {
+                            catalog_row(ui, if ja { "合計消費電力" } else { "TOTAL POWER" }, &format!("{:.1} W", tp.total_watts), false, p);
+                            catalog_row(ui, if ja { "内訳" } else { "BREAKDOWN" }, &format!("GPU {:.0}W + CPU {:.0}W + SYS {:.0}W", tp.gpu_watts, tp.cpu_watts, tp.system_misc_watts), false, p);
+                            catalog_row(ui, if ja { "電気代目安" } else { "EST COST" }, &format!("¥{:.2}/h · ¥{:.0}/月(8h)", yen_h, yen_h * 8.0 * 30.0), false, p);
+                            if let Some(bp) = tp.battery_pct {
+                                catalog_row(ui, if ja { "バッテリー" } else { "BATTERY" }, &format!("{:.0}% ({})", bp, if tp.battery_charging { "AC" } else { "放電" }), false, p);
+                            }
+                        }
+                        ChassisPart::FrontFans | ChassisPart::RearFan | ChassisPart::Motherboard => {
+                            catalog_row(ui, if ja { "マザーボード温度" } else { "MB TEMP" }, &format!("{:.1}°C", tp.mb_temp_c.unwrap_or(35.0)), false, p);
+                            catalog_row(ui, if ja { "ケースファン" } else { "CASE FAN" }, &format!("{} RPM", tp.case_fan_rpm), false, p);
+                            catalog_row(ui, if ja { "CPU ファン" } else { "CPU FAN" }, &format!("{} RPM", tp.cpu_fan_rpm), false, p);
+                        }
+                        ChassisPart::Network => {
+                            catalog_row(ui, if ja { "受信 / 送信" } else { "RX / TX" }, &format!("↓ {} · ↑ {}", format_rate_kbs(snap.net_rx_kbs), format_rate_kbs(snap.net_tx_kbs)), false, p);
+                        }
+                    }
+                } else {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(if ja {
+                            "左の PC 内部図の CPU・GPU・メモリ・SSD・PSU・ファンをクリックすると、ここに詳細スペックとジャンプボタンが表示されます。"
+                        } else {
+                            "Click any component in the PC cutaway (CPU, GPU, RAM, SSD, PSU, Fans) to inspect details here."
+                        })
+                        .size(11.0)
+                        .color(p.ink_dim),
+                    );
+                }
+            });
+            ui.add_space(10.0);
+        }
+
+        // Hardware & Detailed GPU Specs
         adaptive_section_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_heading(ui, "01 / HARDWARE", if ja { "ハードウェア情報" } else { "Hardware telemetry" }, p);
+            section_heading(ui, "01 / HARDWARE", if ja { "ハードウェア・GPU 詳細" } else { "Hardware & GPU details" }, p);
             ui.add_space(6.0);
             rule(ui, p);
 
@@ -2847,34 +3043,97 @@ impl TaskscopeApp {
                 false,
                 p,
             );
-            catalog_row(ui, if ja { "CPU 使用率" } else { "CPU LOAD" }, &format!("{:.1}%", snap.cpu_total_pct), false, p);
             catalog_row(ui, if ja { "物理メモリ" } else { "MEMORY" }, &format!("{:.2} / {:.2} GB", snap.ram_used_gb, snap.ram_total_gb), false, p);
-            catalog_row(ui, if ja { "スワップ" } else { "SWAP" }, &format!("{:.2} / {:.2} GB", snap.swap_used_gb, snap.swap_total_gb), false, p);
-            catalog_row(ui, "GPU", &snap.gpu.name, false, p);
-            if snap.gpu.live_telemetry {
+            catalog_row(ui, "GPU", &gpu.name, false, p);
+            if gpu.live_telemetry {
                 catalog_row(
                     ui,
-                    if ja { "GPU 使用率" } else { "GPU LOAD" },
-                    &format!(
-                        "{:.0}%  ·  VRAM {:.0}/{:.0} MB",
-                        snap.gpu.util_pct, snap.gpu.vram_used_mb, snap.gpu.vram_total_mb
-                    ),
+                    if ja { "GPU / VRAM" } else { "GPU / VRAM" },
+                    &format!("{:.0}%  ·  {:.0} / {:.0} MB", gpu.util_pct, gpu.vram_used_mb, gpu.vram_total_mb),
                     false,
                     p,
                 );
+                if let (Some(c), Some(m)) = (gpu.clock_core_mhz, gpu.clock_mem_mhz) {
+                    catalog_row(ui, if ja { "GPU クロック" } else { "GPU CLOCKS" }, &format!("Core {} MHz · Mem {} MHz", c, m), false, p);
+                }
+                if let Some(drv) = &gpu.driver_version {
+                    let pcie = match (gpu.pcie_gen, gpu.pcie_width) {
+                        (Some(g), Some(w)) => format!(" · PCIe {}.0 x{}", g, w),
+                        _ => String::new(),
+                    };
+                    catalog_row(ui, if ja { "ドライバ" } else { "DRIVER" }, &format!("{}{}", drv, pcie), false, p);
+                }
             }
-            catalog_row(ui, if ja { "プロセス数" } else { "PROCESSES" }, &snap.processes.len().to_string(), false, p);
             catalog_row(ui, if ja { "稼働時間" } else { "UPTIME" }, &format_duration(snap.uptime_secs), false, p);
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
+
+        // Power, Thermals & Electricity Cost Card
+        adaptive_section_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_heading(ui, "02 / POWER & COST", if ja { "消費電力・電気代・センサー" } else { "Power, cost & sensors" }, p);
+            ui.add_space(6.0);
+            rule(ui, p);
+
+            catalog_row(
+                ui,
+                if ja { "消費電力" } else { "POWER" },
+                &format!("{:.0} W  (GPU {:.0}W · CPU {:.0}W)", tp.total_watts, tp.gpu_watts, tp.cpu_watts),
+                false,
+                p,
+            );
+            catalog_row(
+                ui,
+                if ja { "電気代目安" } else { "COST EST" },
+                &format!("¥{:.2}/h · ¥{:.0}/月(8h/日) @{:.0}円", yen_h, yen_h * 8.0 * 30.0, rate),
+                false,
+                p,
+            );
+            catalog_row(
+                ui,
+                if ja { "温度 (CPU/GPU)" } else { "TEMPS" },
+                &format!(
+                    "CPU {:.0}°C · GPU {}°C",
+                    tp.cpu_temp_c,
+                    tp.gpu_temp_c.map(|v| format!("{:.0}", v)).unwrap_or_else(|| "—".into())
+                ),
+                false,
+                p,
+            );
+            catalog_row(
+                ui,
+                if ja { "ファン" } else { "FANS" },
+                &format!(
+                    "CPU {} RPM · GPU {}%",
+                    tp.cpu_fan_rpm,
+                    tp.gpu_fan_pct.map(|v| format!("{:.0}", v)).unwrap_or_else(|| "—".into())
+                ),
+                false,
+                p,
+            );
+            if !tp.lhm_connected {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(if ja {
+                        "※ GPU 温度/電力/ファンは実測。マザーボードの CPU/ケースファン RPM を実測するには LibreHardwareMonitor を起動すると自動連携します。"
+                    } else {
+                        "Tip: GPU metrics are live. Run LibreHardwareMonitor in the background to unlock motherboard CPU/case fan RPM sensors."
+                    })
+                    .size(9.5)
+                    .color(p.ink_dim),
+                );
+            }
+        });
+
+        ui.add_space(10.0);
 
         adaptive_section_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_heading(ui, "02 / ADAPTERS", if ja { "ネットワーク アダプタ" } else { "Network adapters" }, p);
+            section_heading(ui, "03 / ADAPTERS", if ja { "ネットワーク アダプタ" } else { "Network adapters" }, p);
             ui.add_space(6.0);
             rule(ui, p);
-            for n in snap.networks.iter().take(6) {
+            for n in snap.networks.iter().take(5) {
                 catalog_row(
                     ui,
                     &truncate_str(&n.name, 14),
