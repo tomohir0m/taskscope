@@ -1588,12 +1588,6 @@ impl TaskscopeApp {
                     ui.add_space(4.0);
                 }
 
-                if typo_switch(ui, self.store.settings.theme.short_label(ja), false, p) {
-                    let next = self.store.settings.theme.next();
-                    self.apply_theme_and_save(ctx, next);
-                    self.notify(format!("テーマ: {}", next.label(ja)));
-                }
-                ui.add_space(4.0);
                 if typo_switch(
                     ui,
                     self.store.settings.refresh_rate.short_label(),
@@ -5968,8 +5962,13 @@ impl TaskscopeApp {
 
                         ui.add_space(12.0);
                         rule(ui, p);
-                        ui.add_space(14.0);
+                        ui.add_space(12.0);
 
+                        ScrollArea::vertical()
+                            .id_salt("settings_body_scroll")
+                            .max_height((screen.height() - 190.0).max(360.0))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
                         section_heading(ui, "01 / APPEARANCE", if ja { "外観・言語" } else { "Appearance & language" }, p);
                         ui.add_space(8.0);
 
@@ -6096,8 +6095,8 @@ impl TaskscopeApp {
 
                         section_heading(
                             ui,
-                            "04 / UPDATE",
-                            if ja { "アップデート (GitHub Release)" } else { "Updates (GitHub Release)" },
+                            "04 / VERSION & UPDATE",
+                            if ja { "バージョン情報・アップデート" } else { "Version & Updates" },
                             p,
                         );
                         ui.add_space(8.0);
@@ -6110,7 +6109,7 @@ impl TaskscopeApp {
 
                         setting_row(ui, if ja { "バージョン" } else { "VERSION" }, p, |ui| {
                             ui.label(
-                                RichText::new(format!("v{}", CURRENT_VERSION))
+                                RichText::new(format!("TASKSCOPE v{}", CURRENT_VERSION))
                                     .monospace()
                                     .size(11.5)
                                     .strong()
@@ -6118,7 +6117,13 @@ impl TaskscopeApp {
                             );
                             ui.add_space(8.0);
                             match &upd_status {
-                                UpdateStatus::Idle => {}
+                                UpdateStatus::Idle => {
+                                    ui.label(
+                                        RichText::new(if ja { "未確認" } else { "Not checked" })
+                                            .size(10.5)
+                                            .color(p.ink_dim),
+                                    );
+                                }
                                 UpdateStatus::Checking => {
                                     ui.label(
                                         RichText::new(if ja { "確認中..." } else { "Checking..." })
@@ -6129,7 +6134,7 @@ impl TaskscopeApp {
                                 UpdateStatus::UpToDate { checked_at } => {
                                     ui.label(
                                         RichText::new(if ja {
-                                            format!("最新です ({})", checked_at.format("%H:%M"))
+                                            format!("最新バージョンです ({})", checked_at.format("%H:%M"))
                                         } else {
                                             format!("Up to date ({})", checked_at.format("%H:%M"))
                                         })
@@ -6183,29 +6188,27 @@ impl TaskscopeApp {
                             }
                         });
 
-                        setting_row(ui, if ja { "自動確認" } else { "AUTO CHECK" }, p, |ui| {
-                            if toggle_btn(
-                                ui,
-                                if ja { "起動時に更新を確認" } else { "Check on startup" },
-                                self.store.settings.auto_check_updates,
-                                p,
-                            ) {
-                                self.store.settings.auto_check_updates =
-                                    !self.store.settings.auto_check_updates;
-                                self.store.save();
-                            }
-                            if action_btn(
-                                ui,
-                                if ja { "今すぐ確認" } else { "CHECK NOW" },
-                                false,
-                                p,
-                            ) {
+                        setting_row(ui, if ja { "アップデート" } else { "UPDATE" }, p, |ui| {
+                            let is_busy = matches!(
+                                upd_status,
+                                UpdateStatus::Checking
+                                    | UpdateStatus::Downloading { .. }
+                                    | UpdateStatus::Applying { .. }
+                            );
+                            if !is_busy
+                                && action_btn(
+                                    ui,
+                                    if ja { "アプデ確認" } else { "CHECK UPDATE" },
+                                    false,
+                                    p,
+                                )
+                            {
                                 check_for_updates(self.updater.clone(), ctx.clone(), false);
                             }
                             if let UpdateStatus::Available(info) = upd_status.clone() {
                                 if action_btn(
                                     ui,
-                                    if ja { "更新して再起動" } else { "UPDATE & RESTART" },
+                                    if ja { "今すぐアプデして再起動" } else { "UPDATE & RESTART" },
                                     true,
                                     p,
                                 ) {
@@ -6213,13 +6216,36 @@ impl TaskscopeApp {
                                     self.update_modal_open = true;
                                     download_and_install(self.updater.clone(), info, ctx.clone());
                                 }
+                                if action_btn(
+                                    ui,
+                                    if ja { "変更点" } else { "NOTES" },
+                                    false,
+                                    p,
+                                ) {
+                                    self.settings_open = false;
+                                    self.update_modal_open = true;
+                                }
                             }
-                            if action_btn(ui, "GitHub", false, p) {
+                            if action_btn(ui, "GitHub Release", false, p) {
                                 open_releases_page();
                             }
                         });
 
-                        ui.add_space(14.0);
+                        setting_row(ui, if ja { "自動確認" } else { "AUTO CHECK" }, p, |ui| {
+                            if toggle_btn(
+                                ui,
+                                if ja { "起動時にアプデを確認" } else { "Check on startup" },
+                                self.store.settings.auto_check_updates,
+                                p,
+                            ) {
+                                self.store.settings.auto_check_updates =
+                                    !self.store.settings.auto_check_updates;
+                                self.store.save();
+                            }
+                        });
+                        });
+
+                        ui.add_space(12.0);
                         rule(ui, p);
                         ui.add_space(12.0);
 

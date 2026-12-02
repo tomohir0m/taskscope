@@ -32,33 +32,6 @@ impl ThemeKind {
         }
     }
 
-    pub fn short_label(&self, ja: bool) -> &'static str {
-        if ja {
-            match self {
-                Self::Noir => "NOIR",
-                Self::Paper => "PAPER",
-                Self::Win11Dark => "Win11 暗",
-                Self::Win11Light => "Win11 明",
-            }
-        } else {
-            match self {
-                Self::Noir => "NOIR",
-                Self::Paper => "PAPER",
-                Self::Win11Dark => "W11 DARK",
-                Self::Win11Light => "W11 LIGHT",
-            }
-        }
-    }
-
-    pub fn next(&self) -> Self {
-        match self {
-            Self::Noir => Self::Paper,
-            Self::Paper => Self::Win11Dark,
-            Self::Win11Dark => Self::Win11Light,
-            Self::Win11Light => Self::Noir,
-        }
-    }
-
     pub fn is_win11(&self) -> bool {
         matches!(self, Self::Win11Dark | Self::Win11Light)
     }
