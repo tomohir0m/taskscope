@@ -101,7 +101,13 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --title "${TAG} — TASKSCOPE" --generate-notes
           fi
+          # SHA256SUMS lets the in-app updater verify downloads before installing them
+          mkdir -p dist
+          cp artifacts/taskscope-windows/taskscope.exe artifacts/taskscope-macos/taskscope-macos.zip dist/
+          (cd dist && sha256sum taskscope.exe taskscope-macos.zip > SHA256SUMS)
+          cat dist/SHA256SUMS
           gh release upload "$TAG" \
-            artifacts/taskscope-windows/taskscope.exe \
-            artifacts/taskscope-macos/taskscope-macos.zip \
+            dist/taskscope.exe \
+            dist/taskscope-macos.zip \
+            dist/SHA256SUMS \
             --clobber

@@ -24,6 +24,82 @@ pub struct ReleaseInfo {
     pub download_url: String,
     pub asset_name: String,
     pub asset_size: u64,
+    /// SHA-256 reported by GitHub for the asset (`digest: "sha256:..."`), lowercase hex.
+    pub asset_sha256: Option<String>,
+    /// Download URL of the release's `SHA256SUMS` asset, if attached.
+    pub checksums_url: Option<String>,
+}
+
+/// Normalizes a hex SHA-256 string; returns `None` unless it is exactly 64 hex chars.
+fn normalize_sha256(s: &str) -> Option<String> {
+    let s = s.trim();
+    let s = s.strip_prefix("sha256:").unwrap_or(s);
+    if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(s.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Finds the hash for `asset_name` in `sha256sum`-style output (`<hex>  <name>` / `<hex> *<name>`).
+pub fn parse_sha256sums(text: &str, asset_name: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let mut it = line.trim().splitn(2, char::is_whitespace);
+        let hash = it.next()?;
+        let name = it.next()?.trim_start().trim_start_matches('*');
+        if name.eq_ignore_ascii_case(asset_name) {
+            normalize_sha256(hash)
+        } else {
+            None
+        }
+    })
+}
+
+/// Collects the expected SHA-256 for the release asset from every available source.
+/// Fails if no source is available or if the sources disagree.
+fn resolve_expected_sha256(info: &ReleaseInfo) -> Result<String, String> {
+    let mut from_sums: Option<String> = None;
+    if let Some(url) = &info.checksums_url {
+        let mut raw = Vec::with_capacity(1024);
+        win_http::stream_get(url, "Accept: application/octet-stream\r\n", &mut raw, |_, _| {})?;
+        let text = String::from_utf8_lossy(&raw);
+        from_sums = Some(parse_sha256sums(&text, &info.asset_name).ok_or_else(|| {
+            format!("SHA256SUMS has no entry for {}", info.asset_name)
+        })?);
+    }
+    match (&info.asset_sha256, from_sums) {
+        (Some(a), Some(b)) if *a != b => {
+            Err("Checksum sources disagree (GitHub digest vs SHA256SUMS); update aborted".into())
+        }
+        (Some(a), _) => Ok(a.clone()),
+        (None, Some(b)) => Ok(b),
+        (None, None) => Err(
+            "No checksum published for this release; please download it manually from the Releases page"
+                .into(),
+        ),
+    }
+}
+
+/// Writer adapter that feeds every byte written into a SHA-256 hasher.
+struct HashingWriter<W: std::io::Write> {
+    inner: W,
+    hasher: sha2::Sha256,
+}
+
+impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 #[derive(Debug, Clone)]
@@ -542,6 +618,22 @@ pub fn fetch_latest_release() -> Result<ReleaseInfo, String> {
         .ok_or_else(|| "Missing browser_download_url".to_string())?
         .to_string();
     let asset_size = asset.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+    let asset_sha256 = asset
+        .get("digest")
+        .and_then(|x| x.as_str())
+        .filter(|d| d.starts_with("sha256:"))
+        .and_then(normalize_sha256);
+    let checksums_url = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(|n| n.as_str())
+                .map(|n| n.eq_ignore_ascii_case("SHA256SUMS"))
+                .unwrap_or(false)
+        })
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(|x| x.as_str())
+        .map(str::to_string);
 
     Ok(ReleaseInfo {
         tag_name,
@@ -552,6 +644,8 @@ pub fn fetch_latest_release() -> Result<ReleaseInfo, String> {
         download_url,
         asset_name,
         asset_size,
+        asset_sha256,
+        checksums_url,
     })
 }
 
@@ -628,20 +722,27 @@ pub fn download_and_install(
             let new_path = PathBuf::from(format!("{}.new", cur_exe.display()));
             let old_path = PathBuf::from(format!("{}.old", cur_exe.display()));
 
-            let mut file = File::create(&new_path).map_err(|e| {
+            // Resolve the expected checksum first: never install a binary we cannot verify.
+            let expected_sha256 = resolve_expected_sha256(&info)?;
+
+            let file = File::create(&new_path).map_err(|e| {
                 format!(
                     "Cannot write to {} (try running as Administrator or moving to a writable folder): {}",
                     new_path.display(),
                     e
                 )
             })?;
+            let mut writer = HashingWriter {
+                inner: file,
+                hasher: <sha2::Sha256 as sha2::Digest>::new(),
+            };
 
             let mut last_ui_report: u64 = 0;
             let expected = info.asset_size;
             let dl_res = win_http::stream_get(
                 &info.download_url,
                 "Accept: application/octet-stream\r\n",
-                &mut file,
+                &mut writer,
                 |done, total| {
                     let tot = if total > 0 { total } else { expected };
                     if done.saturating_sub(last_ui_report) >= 128 * 1024 || done == tot {
@@ -657,9 +758,15 @@ pub fn download_and_install(
                     }
                 },
             );
+            let HashingWriter { inner: file, hasher } = writer;
+            let flush_res = file.sync_all();
             drop(file);
+            let actual_sha256 = to_hex(&sha2::Digest::finalize(hasher));
 
-            let bytes_written = match dl_res {
+            let bytes_written = match dl_res.and_then(|n| {
+                flush_res.map_err(|e| format!("Write error: {}", e))?;
+                Ok(n)
+            }) {
                 Ok(n) => n,
                 Err(e) => {
                     let _ = fs::remove_file(&new_path);
@@ -677,6 +784,13 @@ pub fn download_and_install(
                 return Err(format!(
                     "Incomplete download ({} / {} bytes)",
                     bytes_written, expected
+                ));
+            }
+            if actual_sha256 != expected_sha256 {
+                let _ = fs::remove_file(&new_path);
+                return Err(format!(
+                    "Checksum mismatch: the download may be corrupted or tampered with (expected {}, got {})",
+                    expected_sha256, actual_sha256
                 ));
             }
             #[cfg(windows)]
@@ -803,6 +917,65 @@ mod tests {
         assert_eq!(h, "api.github.com");
         assert_eq!(p, 443);
         assert_eq!(path, "/repos/tomohir0m/taskscope/releases/latest");
+    }
+
+    const H1: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    #[test]
+    fn test_normalize_sha256() {
+        assert_eq!(normalize_sha256(&format!("sha256:{}", H1.to_uppercase())), Some(H1.into()));
+        assert_eq!(normalize_sha256("abc"), None);
+        assert_eq!(normalize_sha256(&format!("{}zz", &H1[..62])), None);
+    }
+
+    #[test]
+    fn test_parse_sha256sums() {
+        let text = format!(
+            "{h}  taskscope.exe\n{h2} *taskscope-macos.zip\n",
+            h = H1,
+            h2 = "a".repeat(64)
+        );
+        assert_eq!(parse_sha256sums(&text, "taskscope.exe"), Some(H1.into()));
+        assert_eq!(parse_sha256sums(&text, "taskscope-macos.zip"), Some("a".repeat(64)));
+        assert_eq!(parse_sha256sums(&text, "other.exe"), None);
+        // Name must match exactly, not as a suffix
+        assert_eq!(parse_sha256sums(&text, "scope.exe"), None);
+    }
+
+    #[test]
+    fn test_hashing_writer() {
+        use std::io::Write;
+        let mut w = HashingWriter {
+            inner: Vec::new(),
+            hasher: <sha2::Sha256 as sha2::Digest>::new(),
+        };
+        w.write_all(b"abc").unwrap();
+        assert_eq!(w.inner, b"abc");
+        assert_eq!(
+            to_hex(&sha2::Digest::finalize(w.hasher)),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    fn info_with(sha: Option<&str>) -> ReleaseInfo {
+        ReleaseInfo {
+            tag_name: "v1.0.0".into(),
+            version: "1.0.0".into(),
+            title: String::new(),
+            body: String::new(),
+            html_url: String::new(),
+            download_url: String::new(),
+            asset_name: "taskscope.exe".into(),
+            asset_size: 0,
+            asset_sha256: sha.map(str::to_string),
+            checksums_url: None,
+        }
+    }
+
+    #[test]
+    fn test_resolve_expected_sha256_requires_a_source() {
+        assert_eq!(resolve_expected_sha256(&info_with(Some(H1))).unwrap(), H1);
+        assert!(resolve_expected_sha256(&info_with(None)).is_err());
     }
 
     #[test]
