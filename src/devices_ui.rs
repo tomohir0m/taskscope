@@ -1,20 +1,23 @@
+use crate::chassis::{draw_chassis_stage, ChassisContext, ChassisPart};
 use crate::devices::{
     flush_dns_cache, open_device_manager, open_os_settings_for_category, open_volume_mixer,
-    play_stereo_test_tone, poll_xinput_gamepads, rumble_xinput_gamepad, run_ping_test,
-    trigger_device_scan, AudioTestChannel, DeviceCategory, DeviceEntry, DeviceInventoryShared,
-    GamepadLiveState, MonitorDisplayInfo,
+    play_stereo_test_tone, poll_xinput_gamepads, refresh_media_usage, rumble_xinput_gamepad,
+    run_ping_test, trigger_device_scan, AudioTestChannel, DeviceCategory, DeviceEntry,
+    DeviceInventoryShared, GamepadLiveState, MediaDeviceKind, MonitorDisplayInfo,
 };
-use crate::monitor::{format_rate_kbs, MonitorSnapshot};
+use crate::monitor::{format_duration, format_rate_kbs, MonitorSnapshot, SystemHistoryPoint};
+use crate::store::{ChassisFormFactor, PerfVizMode};
 use crate::theme::{
     action_btn, adaptive_section_frame, catalog_row, compact_btn, rule, toggle_btn, typo_switch,
     with_alpha, Palette,
 };
 use crate::visuals::draw_mini_sparkline;
+use chrono::Local;
 use egui::{
     Align, Align2, Color32, FontId, Key, Layout, Pos2, Rect, RichText, Rounding, ScrollArea, Sense,
     Shape, Stroke, TextEdit, Vec2,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,12 +31,19 @@ pub enum SocketFilter {
 #[derive(Debug, Default)]
 pub struct DevicesAction {
     pub jump_pid: Option<u32>,
+    pub jump_perf_mode: Option<PerfVizMode>,
+    pub hover_telemetry: Option<String>,
     pub toast: Option<String>,
 }
 
 pub struct DevicesWorkbenchState {
     pub category: DeviceCategory,
     pub selected_device_id: Option<String>,
+
+    // System (PC本体) hub state
+    pub selected_chassis_part: Option<ChassisPart>,
+    pub wake_armed_expanded: bool,
+    pub media_last_poll: Instant,
 
     // Network tab state
     pub ping_host: String,
@@ -78,8 +88,11 @@ pub struct DevicesWorkbenchState {
 impl Default for DevicesWorkbenchState {
     fn default() -> Self {
         Self {
-            category: DeviceCategory::Network,
+            category: DeviceCategory::System,
             selected_device_id: None,
+            selected_chassis_part: None,
+            wake_armed_expanded: false,
+            media_last_poll: Instant::now() - Duration::from_secs(10),
             ping_host: "1.1.1.1".into(),
             sock_query: String::new(),
             sock_filter: SocketFilter::All,
@@ -181,23 +194,36 @@ pub fn render_dead_pixel_overlay(
         });
 }
 
-/// Top-level entry for the interactive「機器・アダプタ」tab (NO generic "All" tab!).
+/// Top-level entry for the integrated「機器・アダプタ」tab (PC本体 + 7 interactive workbenches).
+#[allow(clippy::too_many_arguments)]
 pub fn render_devices_workbench(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
     snap: &MonitorSnapshot,
+    history: &VecDeque<SystemHistoryPoint>,
+    chassis_form: ChassisFormFactor,
+    yen_per_kwh: f32,
     inv_shared: &Arc<Mutex<DeviceInventoryShared>>,
     state: &mut DevicesWorkbenchState,
     ja: bool,
     p: &Palette,
 ) -> DevicesAction {
     let mut act = DevicesAction::default();
+
+    // Fast background refresh of live Microphone / Camera usage when on System or Audio tab
+    if matches!(state.category, DeviceCategory::System | DeviceCategory::Audio)
+        && state.media_last_poll.elapsed() >= Duration::from_millis(2500)
+    {
+        state.media_last_poll = Instant::now();
+        refresh_media_usage(inv_shared.clone(), ctx.clone());
+    }
+
     let inv = inv_shared
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default();
 
-    // Top Category Switcher Strip (7 purpose-built domain tabs — NO "All"!)
+    // Top Category Switcher Strip (PC本体 + 7 purpose-built domain tabs)
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
         for &cat in DeviceCategory::all() {
@@ -246,6 +272,21 @@ pub fn render_devices_workbench(
 
     // Dispatch to each category's completely bespoke interactive UI!
     match state.category {
+        DeviceCategory::System => {
+            render_tab_system(
+                ui,
+                ctx,
+                snap,
+                history,
+                chassis_form,
+                yen_per_kwh,
+                &inv,
+                state,
+                ja,
+                p,
+                &mut act,
+            );
+        }
         DeviceCategory::Network => {
             render_tab_network(ui, ctx, snap, &inv, inv_shared, state, ja, p, &mut act);
         }
@@ -256,7 +297,7 @@ pub fn render_devices_workbench(
             render_tab_bluetooth(ui, ctx, &inv, state, ja, p, &mut act);
         }
         DeviceCategory::Audio => {
-            render_tab_audio(ui, ctx, &inv, state, ja, p, &mut act);
+            render_tab_audio(ui, ctx, snap, &inv, state, ja, p, &mut act);
         }
         DeviceCategory::Display => {
             render_tab_display(ui, ctx, &inv, state, ja, p, &mut act);
@@ -270,6 +311,977 @@ pub fn render_devices_workbench(
     }
 
     act
+}
+
+fn find_matching_pid(snap: &MonitorSnapshot, exe_hint: &str, app_name: &str) -> Option<u32> {
+    let hint_low = exe_hint.to_lowercase();
+    let app_low = app_name.to_lowercase();
+    if let Some(pr) = snap
+        .processes
+        .iter()
+        .find(|pr| pr.name.to_lowercase() == hint_low || pr.exe_path.to_lowercase().ends_with(&hint_low))
+    {
+        return Some(pr.pid);
+    }
+    if !app_low.is_empty() {
+        if let Some(pr) = snap
+            .processes
+            .iter()
+            .find(|pr| pr.name.to_lowercase().contains(&app_low))
+        {
+            return Some(pr.pid);
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// 0. SYSTEM HUB (PC本体): Interactive Chassis Cutaway + Live Status/Alerts + Peripheral Hub
+// ---------------------------------------------------------------------------
+#[allow(clippy::too_many_arguments)]
+fn render_tab_system(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    snap: &MonitorSnapshot,
+    history: &VecDeque<SystemHistoryPoint>,
+    chassis_form: ChassisFormFactor,
+    yen_per_kwh: f32,
+    inv: &DeviceInventoryShared,
+    state: &mut DevicesWorkbenchState,
+    ja: bool,
+    p: &Palette,
+    act: &mut DevicesAction,
+) {
+    let tp = &snap.thermal_power;
+    let gpu = &snap.gpu;
+
+    // 1. Compact Live Signal Strip — ONLY appears when something is actively in use or needs attention!
+    let ram_pct = if snap.ram_total_gb > 0.0 {
+        snap.ram_used_gb / snap.ram_total_gb * 100.0
+    } else {
+        0.0
+    };
+    let low_disk = snap.disks.iter().find(|d| {
+        d.total_gb > 1.0 && ((d.total_gb - d.used_gb) / d.total_gb * 100.0) < 10.0
+    });
+    let low_bt = inv
+        .devices
+        .iter()
+        .find(|d| d.category == DeviceCategory::Bluetooth && d.connected && d.battery_pct.is_some_and(|b| b <= 20));
+    let cpu_hot = tp.cpu_temp_c >= 85.0;
+    let gpu_hot = gpu.temp_c.is_some_and(|t| t >= 85.0);
+    let ram_high = ram_pct >= 88.0;
+
+    let has_signals = !inv.media_usage.is_empty()
+        || !inv.problem_devices.is_empty()
+        || cpu_hot
+        || gpu_hot
+        || ram_high
+        || low_disk.is_some()
+        || low_bt.is_some();
+
+    if has_signals {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+            // Active Mic / Camera apps
+            for m in &inv.media_usage {
+                let is_cam = m.kind == MediaDeviceKind::Camera;
+                let col = if is_cam { p.danger } else { p.warn };
+                let label = if ja {
+                    format!(
+                        "● {}使用中: {}",
+                        if is_cam { "カメラ" } else { "マイク" },
+                        trunc(&m.app_name, 18)
+                    )
+                } else {
+                    format!(
+                        "● {} ACTIVE: {}",
+                        if is_cam { "CAM" } else { "MIC" },
+                        trunc(&m.app_name, 18)
+                    )
+                };
+                if signal_pill(ui, &label, col, p) {
+                    if let Some(pid) = find_matching_pid(snap, &m.exe_hint, &m.app_name) {
+                        act.jump_pid = Some(pid);
+                    } else {
+                        state.category = DeviceCategory::Audio;
+                    }
+                }
+            }
+            // Hardware / driver errors
+            for err in inv.problem_devices.iter().take(2) {
+                let label = format!("⚠ {} ({})", trunc(&err.name, 20), err.problem_label);
+                if signal_pill(ui, &label, p.danger, p) {
+                    if let Some(cat) = err.category {
+                        state.category = cat;
+                    } else {
+                        open_device_manager();
+                    }
+                }
+            }
+            if cpu_hot {
+                let label = format!("⚠ CPU {:.0}°C", tp.cpu_temp_c);
+                if signal_pill(ui, &label, p.danger, p) {
+                    state.selected_chassis_part = Some(ChassisPart::Cpu);
+                }
+            }
+            if gpu_hot {
+                let label = format!("⚠ GPU {:.0}°C", gpu.temp_c.unwrap_or(0.0));
+                if signal_pill(ui, &label, p.danger, p) {
+                    state.selected_chassis_part = Some(ChassisPart::Gpu);
+                }
+            }
+            if ram_high {
+                let label = if ja {
+                    format!("⚠ メモリ圧迫 {:.0}%", ram_pct)
+                } else {
+                    format!("⚠ RAM {:.0}%", ram_pct)
+                };
+                if signal_pill(ui, &label, p.warn, p) {
+                    state.selected_chassis_part = Some(ChassisPart::Ram);
+                }
+            }
+            if let Some(dk) = low_disk {
+                let free_pct = ((dk.total_gb - dk.used_gb) / dk.total_gb * 100.0).max(0.0);
+                let label = if ja {
+                    format!("⚠ {} 空き残少 {:.0}%", dk.mount, free_pct)
+                } else {
+                    format!("⚠ {} LOW SPACE {:.0}%", dk.mount, free_pct)
+                };
+                if signal_pill(ui, &label, p.warn, p) {
+                    state.selected_chassis_part = Some(ChassisPart::Storage);
+                }
+            }
+            if let Some(bt) = low_bt {
+                let label = format!("⚠ {} {}%", trunc(&bt.name, 16), bt.battery_pct.unwrap_or(0));
+                if signal_pill(ui, &label, p.warn, p) {
+                    state.category = DeviceCategory::Bluetooth;
+                }
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    // 2. Main Split Stage: Left Interactive Chassis + Peripheral Hub Strip | Right Focused Inspector
+    let total_w = ui.available_width();
+    let total_h = ui.available_height().max(320.0);
+    let left_w = (total_w * 0.62).max(340.0).min((total_w - 300.0).max(300.0));
+    let right_w = (total_w - left_w - 14.0).max(260.0);
+
+    ui.horizontal_top(|ui| {
+        // --- LEFT COLUMN: Interactive PC / Mac Cutaway + Peripheral Quick-Jump Strip ---
+        ui.vertical(|ui| {
+            ui.set_width(left_w);
+            let hub_strip_h = 64.0_f32;
+            let stage_h = (total_h - hub_strip_h - 10.0).max(240.0);
+
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(left_w, stage_h), Sense::click());
+            let painter = ui.painter_at(rect);
+            let hover_pos = resp.hover_pos();
+            let clicked_pos = if resp.clicked() {
+                resp.interact_pointer_pos().or(hover_pos)
+            } else {
+                None
+            };
+            let anim_time = ui.input(|i| i.time);
+            ctx.request_repaint_after(Duration::from_millis(33));
+
+            let cctx = ChassisContext {
+                snap,
+                drives: &inv.physical_drives,
+                net_adapters: &inv.net_adapters,
+                yen_per_kwh,
+                anim_time,
+                selected_part: state.selected_chassis_part,
+                hover_pos,
+                clicked_pos,
+                ja,
+                p,
+            };
+            let inter = draw_chassis_stage(&painter, rect, chassis_form, &cctx);
+            act.hover_telemetry = inter.hover_telemetry;
+            if inter.hovered_part.is_some() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if let Some(part) = inter.clicked_part {
+                if state.selected_chassis_part == Some(part) {
+                    state.selected_chassis_part = None;
+                } else {
+                    state.selected_chassis_part = Some(part);
+                }
+            }
+
+            // Recent Hot-Plug Flash Overlay on Chassis Stage (within 8 seconds of connect/disconnect)
+            if let Some(ev) = inv.change_log.front() {
+                let age_secs = (Local::now() - ev.timestamp).num_seconds();
+                if (0..=8).contains(&age_secs) {
+                    let pulse = ((anim_time * 5.0).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
+                    let flash_col = if ev.added { p.accent } else { p.danger };
+                    let tag_text = format!(
+                        "{} {}: {}",
+                        if ev.added { "+" } else { "-" },
+                        if ev.added {
+                            if ja { "接続" } else { "PLUGGED" }
+                        } else if ja {
+                            "切断"
+                        } else {
+                            "UNPLUGGED"
+                        },
+                        trunc(&ev.name, 26)
+                    );
+                    let pill_w = (tag_text.chars().count() as f32 * 7.5 + 26.0).clamp(150.0, left_w * 0.72);
+                    let pill_rect = Rect::from_min_size(
+                        Pos2::new(rect.max.x - pill_w - 10.0, rect.max.y - 34.0),
+                        Vec2::new(pill_w, 26.0),
+                    );
+                    painter.rect(
+                        pill_rect,
+                        Rounding::same(6.0),
+                        with_alpha(p.card, 235),
+                        Stroke::new(1.5_f32, with_alpha(flash_col, (140.0 + pulse * 115.0) as u8)),
+                    );
+                    painter.text(
+                        pill_rect.center(),
+                        Align2::CENTER_CENTER,
+                        tag_text,
+                        FontId::monospace(10.5),
+                        flash_col,
+                    );
+                    if clicked_pos.is_some_and(|pt| pill_rect.contains(pt)) {
+                        state.category = ev.category;
+                    }
+                }
+            }
+
+            ui.add_space(8.0);
+
+            // Interactive Connected Peripheral Hub Strip (1-click jump to any device tab!)
+            let active_nets = inv.net_adapters.iter().filter(|n| n.connected).count();
+            let usb_count = inv.devices.iter().filter(|d| d.category == DeviceCategory::Usb && d.connected).count();
+            let bt_conn: Vec<_> = inv.devices.iter().filter(|d| d.category == DeviceCategory::Bluetooth && d.connected).collect();
+            let bt_min_bat = bt_conn.iter().filter_map(|d| d.battery_pct).min();
+            let audio_count = inv.devices.iter().filter(|d| d.category == DeviceCategory::Audio && d.connected).count();
+            let mic_active = inv.media_usage.iter().any(|m| m.kind == MediaDeviceKind::Microphone);
+            let mon_count = inv.monitors.len();
+            let max_hz = inv.monitors.iter().map(|m| m.refresh_hz).max().unwrap_or(0);
+            let input_count = inv.devices.iter().filter(|d| d.category == DeviceCategory::Input && d.connected).count();
+            let game_count = inv.devices.iter().filter(|d| d.category == DeviceCategory::Gaming && d.connected).count();
+
+            let tiles: [(DeviceCategory, String, String, bool); 7] = [
+                (
+                    DeviceCategory::Network,
+                    if ja { "ネットワーク".into() } else { "NET".into() },
+                    if active_nets > 0 {
+                        format!("↓{}", format_rate_kbs(snap.net_rx_kbs))
+                    } else if ja {
+                        "未接続".into()
+                    } else {
+                        "OFFLINE".into()
+                    },
+                    active_nets > 0,
+                ),
+                (
+                    DeviceCategory::Usb,
+                    "USB".into(),
+                    if ja { format!("{} 台", usb_count) } else { format!("{} DEV", usb_count) },
+                    usb_count > 0,
+                ),
+                (
+                    DeviceCategory::Bluetooth,
+                    "BT".into(),
+                    if let Some(b) = bt_min_bat {
+                        format!("{} · {}%", bt_conn.len(), b)
+                    } else if ja {
+                        format!("{} 台", bt_conn.len())
+                    } else {
+                        format!("{} ON", bt_conn.len())
+                    },
+                    !bt_conn.is_empty(),
+                ),
+                (
+                    DeviceCategory::Audio,
+                    if ja { "オーディオ".into() } else { "AUDIO".into() },
+                    if mic_active {
+                        if ja { "● マイク使用中".into() } else { "● MIC ON".into() }
+                    } else if ja {
+                        format!("{} 機器", audio_count)
+                    } else {
+                        format!("{} ENDPT", audio_count)
+                    },
+                    mic_active,
+                ),
+                (
+                    DeviceCategory::Display,
+                    if ja { "モニタ".into() } else { "DISPLAY".into() },
+                    if max_hz > 0 {
+                        format!("{} · {}Hz", mon_count, max_hz)
+                    } else {
+                        format!("{}", mon_count)
+                    },
+                    mon_count > 0,
+                ),
+                (
+                    DeviceCategory::Input,
+                    if ja { "入力".into() } else { "INPUT".into() },
+                    if ja { format!("{} 台", input_count) } else { format!("{} DEV", input_count) },
+                    input_count > 0,
+                ),
+                (
+                    DeviceCategory::Gaming,
+                    if ja { "ゲーム".into() } else { "GAME".into() },
+                    if game_count > 0 {
+                        format!("{} PAD", game_count)
+                    } else {
+                        "—".into()
+                    },
+                    game_count > 0,
+                ),
+            ];
+
+            let gap = 6.0_f32;
+            let tile_w = ((left_w - gap * 6.0) / 7.0).max(66.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(gap, 4.0);
+                for (cat, title, val, accent_on) in tiles {
+                    let (tr, resp) = ui.allocate_exact_size(Vec2::new(tile_w, 50.0), Sense::click());
+                    let hovered = resp.hovered();
+                    if hovered {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let pt = ui.painter();
+                    let stroke_col = if hovered {
+                        p.accent
+                    } else if cat == DeviceCategory::Audio && mic_active {
+                        p.warn
+                    } else {
+                        p.hairline
+                    };
+                    pt.rect(
+                        tr,
+                        Rounding::same(p.card_radius.min(8.0)),
+                        if hovered { p.selected_row } else { p.card },
+                        Stroke::new(if hovered { 1.4_f32 } else { 1.0_f32 }, stroke_col),
+                    );
+                    pt.text(
+                        Pos2::new(tr.center().x, tr.min.y + 15.0),
+                        Align2::CENTER_CENTER,
+                        &title,
+                        FontId::proportional(10.0),
+                        p.ink_dim,
+                    );
+                    let val_col = if cat == DeviceCategory::Audio && mic_active {
+                        p.warn
+                    } else if accent_on {
+                        p.ink
+                    } else {
+                        p.ink_dim
+                    };
+                    pt.text(
+                        Pos2::new(tr.center().x, tr.max.y - 16.0),
+                        Align2::CENTER_CENTER,
+                        trunc(&val, 11),
+                        FontId::monospace(10.5),
+                        val_col,
+                    );
+                    if resp.clicked() {
+                        state.category = cat;
+                        state.selected_device_id = None;
+                    }
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // --- RIGHT COLUMN: Focused Part Inspector OR Live System Status / Media / Wake / Health ---
+        ui.vertical(|ui| {
+            ui.set_width(right_w);
+            ScrollArea::vertical()
+                .id_salt("system_hub_inspector_scroll")
+                .max_height(total_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    render_system_inspector(
+                        ui,
+                        ctx,
+                        snap,
+                        history,
+                        chassis_form,
+                        yen_per_kwh,
+                        inv,
+                        state,
+                        ja,
+                        p,
+                        act,
+                    );
+                });
+        });
+    });
+}
+
+fn signal_pill(ui: &mut egui::Ui, text: &str, col: Color32, p: &Palette) -> bool {
+    let resp = egui::Frame::none()
+        .fill(with_alpha(col, 24))
+        .stroke(Stroke::new(1.0_f32, with_alpha(col, 140)))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 4.0))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(text)
+                    .size(10.5)
+                    .strong()
+                    .color(if p.is_dark { col } else { p.ink }),
+            );
+        })
+        .response
+        .interact(Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_system_inspector(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    snap: &MonitorSnapshot,
+    history: &VecDeque<SystemHistoryPoint>,
+    chassis_form: ChassisFormFactor,
+    yen_per_kwh: f32,
+    inv: &DeviceInventoryShared,
+    state: &mut DevicesWorkbenchState,
+    ja: bool,
+    p: &Palette,
+    act: &mut DevicesAction,
+) {
+    let gpu = &snap.gpu;
+    let tp = &snap.thermal_power;
+    let yen_h = (tp.total_watts as f64 / 1000.0) * yen_per_kwh as f64;
+
+    // A) When a chassis part is selected: Focused Part Telemetry + Top Consuming Processes
+    if let Some(part) = state.selected_chassis_part {
+        adaptive_section_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(part.label(ja))
+                        .size(14.5)
+                        .strong()
+                        .color(p.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if compact_btn(ui, if ja { "× 閉じる" } else { "× CLOSE" }, p) {
+                        state.selected_chassis_part = None;
+                    }
+                    if part == ChassisPart::Network {
+                        if compact_btn(ui, if ja { "ネットワークへ →" } else { "NETWORK →" }, p) {
+                            state.category = DeviceCategory::Network;
+                        }
+                    } else if let Some(target) = part.target_perf_mode() {
+                        if compact_btn(ui, if ja { "グラフ詳細 →" } else { "DETAILS →" }, p) {
+                            act.jump_perf_mode = Some(target);
+                        }
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            rule(ui, p);
+            ui.add_space(6.0);
+
+            match part {
+                ChassisPart::Cpu => {
+                    let cpu_vals: Vec<f32> = history.iter().map(|h| h.cpu_pct).collect();
+                    draw_mini_sparkline(
+                        ui,
+                        if ja { "CPU 使用率推移" } else { "CPU LOAD" },
+                        &format!("{:.1}%", snap.cpu_total_pct),
+                        &cpu_vals,
+                        100.0,
+                        p,
+                    );
+                    ui.add_space(8.0);
+                    catalog_row(ui, if ja { "モデル" } else { "MODEL" }, &snap.cpu_brand, true, p);
+                    catalog_row(
+                        ui,
+                        if ja { "コア / スレッド" } else { "CORES" },
+                        &format!("{} 物理 / {} 論理", snap.physical_cores, snap.logical_cores),
+                        false,
+                        p,
+                    );
+                    catalog_row(
+                        ui,
+                        if ja { "動作クロック" } else { "CLOCK" },
+                        &format!("{} MHz ({:.2} GHz)", snap.cpu_freq_mhz, snap.cpu_freq_mhz as f64 / 1000.0),
+                        false,
+                        p,
+                    );
+                    catalog_row(ui, if ja { "温度" } else { "TEMP" }, &format!("{:.1} °C", tp.cpu_temp_c), false, p);
+                    catalog_row(ui, if ja { "消費電力" } else { "POWER" }, &format!("{:.1} W", tp.cpu_watts), false, p);
+                    if tp.cpu_fan_rpm > 0 {
+                        catalog_row(ui, if ja { "冷却ファン" } else { "COOLER" }, &format!("{} RPM", tp.cpu_fan_rpm), false, p);
+                    }
+
+                    ui.add_space(10.0);
+                    section_head(ui, "TOP CPU PROCESSES", if ja { "CPU 上位プロセス" } else { "Top CPU Processes" }, p);
+                    ui.add_space(4.0);
+                    let mut by_cpu: Vec<_> = snap.processes.iter().collect();
+                    by_cpu.sort_by(|a, b| b.cpu_pct.partial_cmp(&a.cpu_pct).unwrap_or(std::cmp::Ordering::Equal));
+                    for pr in by_cpu.iter().take(5) {
+                        if catalog_row(
+                            ui,
+                            &trunc(&pr.name, 14),
+                            &format!("{:.1}%  ·  {:.0} MB  ·  PID {}", pr.cpu_pct, pr.memory_mb, pr.pid),
+                            true,
+                            p,
+                        ) {
+                            act.jump_pid = Some(pr.pid);
+                        }
+                    }
+                }
+                ChassisPart::Gpu => {
+                    let gpu_vals: Vec<f32> = history.iter().map(|h| h.gpu_pct).collect();
+                    draw_mini_sparkline(
+                        ui,
+                        if ja { "GPU 使用率推移" } else { "GPU LOAD" },
+                        &format!("{:.1}%", gpu.util_pct),
+                        &gpu_vals,
+                        100.0,
+                        p,
+                    );
+                    ui.add_space(8.0);
+                    if catalog_row(ui, if ja { "モデル" } else { "MODEL" }, &gpu.name, true, p) {
+                        ctx.copy_text(gpu.name.clone());
+                        act.toast = Some(if ja { "GPU 名をコピーしました" } else { "COPIED GPU NAME" }.into());
+                    }
+                    if gpu.vram_total_mb > 0.0 {
+                        let vp = (gpu.vram_used_mb / gpu.vram_total_mb * 100.0).clamp(0.0, 100.0);
+                        catalog_row(
+                            ui,
+                            "VRAM",
+                            &format!("{:.0} / {:.0} MB ({:.1}%)", gpu.vram_used_mb, gpu.vram_total_mb, vp),
+                            false,
+                            p,
+                        );
+                    }
+                    catalog_row(
+                        ui,
+                        if ja { "エンジン" } else { "ENGINES" },
+                        &format!(
+                            "3D {:.0}% · Copy {:.0}% · Dec {:.0}% · Enc {:.0}%",
+                            gpu.engine_3d_pct, gpu.engine_copy_pct, gpu.engine_decode_pct, gpu.engine_encode_pct
+                        ),
+                        false,
+                        p,
+                    );
+                    if let (Some(c), Some(m)) = (gpu.clock_core_mhz, gpu.clock_mem_mhz) {
+                        catalog_row(ui, if ja { "クロック" } else { "CLOCKS" }, &format!("Core {} MHz · Mem {} MHz", c, m), false, p);
+                    }
+                    if let Some(t) = gpu.temp_c {
+                        catalog_row(ui, if ja { "温度" } else { "TEMP" }, &format!("{:.0} °C", t), false, p);
+                    }
+                    if let Some(f) = gpu.fan_pct {
+                        catalog_row(ui, if ja { "ファン" } else { "FAN" }, &format!("{:.0}%", f), false, p);
+                    }
+                    let pwr_s = match (gpu.power_w, gpu.power_limit_w) {
+                        (Some(w), Some(l)) => format!("{:.1} W / 上限 {:.0} W", w, l),
+                        (Some(w), None) => format!("{:.1} W", w),
+                        _ => format!("{:.1} W", tp.gpu_watts),
+                    };
+                    catalog_row(ui, if ja { "消費電力" } else { "POWER" }, &pwr_s, false, p);
+                    if let Some(drv) = &gpu.driver_version {
+                        let pcie = match (gpu.pcie_gen, gpu.pcie_width) {
+                            (Some(g), Some(w)) => format!("  ·  PCIe {}.0 x{}", g, w),
+                            _ => String::new(),
+                        };
+                        catalog_row(ui, if ja { "ドライバ" } else { "DRIVER" }, &format!("{}{}", drv, pcie), false, p);
+                    }
+
+                    ui.add_space(10.0);
+                    section_head(ui, "TOP GPU PROCESSES", if ja { "GPU 上位プロセス" } else { "Top GPU Processes" }, p);
+                    ui.add_space(4.0);
+                    let mut by_gpu: Vec<_> = snap
+                        .processes
+                        .iter()
+                        .filter(|pr| pr.gpu_pct > 0.05 || pr.gpu_mem_mb >= 1.0)
+                        .collect();
+                    by_gpu.sort_by(|a, b| {
+                        b.gpu_pct
+                            .partial_cmp(&a.gpu_pct)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| b.gpu_mem_mb.partial_cmp(&a.gpu_mem_mb).unwrap_or(std::cmp::Ordering::Equal))
+                    });
+                    if by_gpu.is_empty() {
+                        ui.label(RichText::new(if ja { "稼働中の GPU プロセスなし" } else { "No active GPU processes" }).size(10.5).color(p.ink_dim));
+                    } else {
+                        for pr in by_gpu.iter().take(5) {
+                            if catalog_row(
+                                ui,
+                                &trunc(&pr.name, 14),
+                                &format!("GPU {:.1}%  ·  VRAM {:.0} MB", pr.gpu_pct, pr.gpu_mem_mb),
+                                true,
+                                p,
+                            ) {
+                                act.jump_pid = Some(pr.pid);
+                            }
+                        }
+                    }
+                }
+                ChassisPart::Ram => {
+                    let ram_vals: Vec<f32> = history.iter().map(|h| h.ram_pct).collect();
+                    let ram_pct = if snap.ram_total_gb > 0.0 {
+                        snap.ram_used_gb / snap.ram_total_gb * 100.0
+                    } else {
+                        0.0
+                    };
+                    draw_mini_sparkline(
+                        ui,
+                        if ja { "メモリ使用率推移" } else { "MEMORY LOAD" },
+                        &format!("{:.1}%", ram_pct),
+                        &ram_vals,
+                        100.0,
+                        p,
+                    );
+                    ui.add_space(8.0);
+                    catalog_row(ui, if ja { "使用中 / 合計" } else { "USED / TOTAL" }, &format!("{:.2} / {:.2} GB ({:.1}%)", snap.ram_used_gb, snap.ram_total_gb, ram_pct), false, p);
+                    catalog_row(ui, if ja { "空きメモリ" } else { "AVAILABLE" }, &format!("{:.2} GB", (snap.ram_total_gb - snap.ram_used_gb).max(0.0)), false, p);
+                    catalog_row(ui, if ja { "スワップ" } else { "SWAP" }, &format!("{:.2} / {:.2} GB", snap.swap_used_gb, snap.swap_total_gb), false, p);
+
+                    ui.add_space(10.0);
+                    section_head(ui, "TOP MEMORY PROCESSES", if ja { "メモリ上位プロセス" } else { "Top Memory Processes" }, p);
+                    ui.add_space(4.0);
+                    let mut by_mem: Vec<_> = snap.processes.iter().collect();
+                    by_mem.sort_by(|a, b| b.memory_mb.partial_cmp(&a.memory_mb).unwrap_or(std::cmp::Ordering::Equal));
+                    for pr in by_mem.iter().take(6) {
+                        if catalog_row(
+                            ui,
+                            &trunc(&pr.name, 14),
+                            &format!("{:.1} MB  ·  PID {}", pr.memory_mb, pr.pid),
+                            true,
+                            p,
+                        ) {
+                            act.jump_pid = Some(pr.pid);
+                        }
+                    }
+                }
+                ChassisPart::Storage | ChassisPart::Hdd => {
+                    catalog_row(
+                        ui,
+                        if ja { "読込 / 書込" } else { "READ / WRITE" },
+                        &format!("R {}  ·  W {}", format_rate_kbs(snap.disk_read_kbs), format_rate_kbs(snap.disk_write_kbs)),
+                        false,
+                        p,
+                    );
+                    if !inv.physical_drives.is_empty() {
+                        ui.add_space(8.0);
+                        section_head(ui, "PHYSICAL DRIVES", if ja { "搭載ドライブ" } else { "Physical Drives" }, p);
+                        ui.add_space(4.0);
+                        for d in &inv.physical_drives {
+                            let t = d.temp_c.map(|v| format!(" · {:.0}°C", v)).unwrap_or_default();
+                            let sz = if d.size_gb > 0.0 { format!(" · {:.0} GB", d.size_gb) } else { String::new() };
+                            catalog_row(
+                                ui,
+                                d.media_type.label(),
+                                &format!("{}{}{} ({})", d.model, sz, t, d.health),
+                                false,
+                                p,
+                            );
+                        }
+                    }
+                    ui.add_space(8.0);
+                    section_head(ui, "VOLUMES", if ja { "パーティション容量" } else { "Volumes" }, p);
+                    ui.add_space(4.0);
+                    for v in &snap.disks {
+                        let pct = if v.total_gb > 0.0 { v.used_gb / v.total_gb * 100.0 } else { 0.0 };
+                        catalog_row(
+                            ui,
+                            &v.mount,
+                            &format!("{:.0} / {:.0} GB ({:.0}%)  ·  {}", v.used_gb, v.total_gb, pct, v.fs),
+                            false,
+                            p,
+                        );
+                    }
+                    // Top Disk I/O processes!
+                    ui.add_space(8.0);
+                    section_head(ui, "TOP DISK I/O PROCESSES", if ja { "ディスク I/O 上位プロセス" } else { "Top Disk I/O Processes" }, p);
+                    ui.add_space(4.0);
+                    let mut by_io: Vec<_> = snap
+                        .processes
+                        .iter()
+                        .filter(|pr| (pr.disk_read_kbs + pr.disk_write_kbs) > 0.5)
+                        .collect();
+                    by_io.sort_by(|a, b| {
+                        (b.disk_read_kbs + b.disk_write_kbs)
+                            .partial_cmp(&(a.disk_read_kbs + a.disk_write_kbs))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    if by_io.is_empty() {
+                        ui.label(RichText::new(if ja { "高負荷なディスク I/O なし" } else { "No heavy disk I/O" }).size(10.5).color(p.ink_dim));
+                    } else {
+                        for pr in by_io.iter().take(4) {
+                            if catalog_row(
+                                ui,
+                                &trunc(&pr.name, 14),
+                                &format!("R {} · W {}", format_rate_kbs(pr.disk_read_kbs), format_rate_kbs(pr.disk_write_kbs)),
+                                true,
+                                p,
+                            ) {
+                                act.jump_pid = Some(pr.pid);
+                            }
+                        }
+                    }
+                }
+                ChassisPart::Psu | ChassisPart::Battery => {
+                    let w_vals: Vec<f32> = history.iter().map(|h| h.total_watts).collect();
+                    let w_max = w_vals.iter().copied().fold(250.0_f32, f32::max);
+                    draw_mini_sparkline(
+                        ui,
+                        if ja { "消費電力推移" } else { "POWER DRAW" },
+                        &format!("{:.0} W", tp.total_watts),
+                        &w_vals,
+                        w_max,
+                        p,
+                    );
+                    ui.add_space(8.0);
+                    catalog_row(ui, if ja { "総消費電力" } else { "TOTAL" }, &format!("{:.1} W", tp.total_watts), false, p);
+                    catalog_row(ui, "GPU / CPU / 他", &format!("{:.0}W / {:.0}W / {:.0}W", tp.gpu_watts, tp.cpu_watts, tp.system_misc_watts), false, p);
+                    catalog_row(ui, if ja { "電気代 (1時間)" } else { "HOURLY COST" }, &format!("¥{:.2} / h (@{:.0}円/kWh)", yen_h, yen_per_kwh), false, p);
+                    catalog_row(ui, if ja { "電気代 (月8h/日)" } else { "MONTHLY (8H/D)" }, &format!("¥{:.0} / 月 (¥{:.1} / 日)", yen_h * 8.0 * 30.0, yen_h * 8.0), false, p);
+                    catalog_row(ui, if ja { "セッション累計" } else { "SESSION" }, &format!("{:.2} Wh", tp.session_wh), false, p);
+                    if let Some(bp) = tp.battery_pct {
+                        catalog_row(ui, if ja { "バッテリー" } else { "BATTERY" }, &format!("{:.0}% ({})", bp, if tp.battery_charging { "充電中 / AC" } else { "バッテリー駆動" }), false, p);
+                    }
+                }
+                ChassisPart::Network => {
+                    catalog_row(
+                        ui,
+                        if ja { "現在速度" } else { "LIVE RATE" },
+                        &format!("↓ {}  ·  ↑ {}", format_rate_kbs(snap.net_rx_kbs), format_rate_kbs(snap.net_tx_kbs)),
+                        false,
+                        p,
+                    );
+                    catalog_row(ui, if ja { "ソケット数" } else { "SOCKETS" }, &format!("{}", snap.sockets.len()), false, p);
+                    for na in inv.net_adapters.iter().filter(|a| a.connected).take(3) {
+                        ui.add_space(4.0);
+                        catalog_row(ui, if na.is_wifi { "Wi-Fi" } else { "有線LAN" }, &na.name, false, p);
+                        if let Some(s) = &na.ssid {
+                            let sig = na.signal_pct.map(|v| format!(" ({}%)", v)).unwrap_or_default();
+                            catalog_row(ui, "SSID", &format!("{}{}", s, sig), false, p);
+                        }
+                        if !na.ipv4.is_empty() && catalog_row(ui, "IPv4", &na.ipv4, true, p) {
+                            ctx.copy_text(na.ipv4.clone());
+                            act.toast = Some(if ja { "IPv4 をコピーしました" } else { "COPIED IPV4" }.into());
+                        }
+                    }
+                    // Top active socket processes!
+                    let mut sock_counts: HashMap<u32, (String, usize)> = HashMap::new();
+                    for sk in &snap.sockets {
+                        if sk.pid > 0 {
+                            let entry = sock_counts
+                                .entry(sk.pid)
+                                .or_insert_with(|| (sk.proc_name.clone(), 0));
+                            entry.1 += 1;
+                        }
+                    }
+                    let mut top_net: Vec<_> = sock_counts.into_iter().collect();
+                    top_net.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+                    if !top_net.is_empty() {
+                        ui.add_space(8.0);
+                        section_head(ui, "TOP SOCKET PROCESSES", if ja { "通信ソケット上位プロセス" } else { "Top Socket Processes" }, p);
+                        ui.add_space(4.0);
+                        for (pid, (name, cnt)) in top_net.into_iter().take(4) {
+                            if catalog_row(
+                                ui,
+                                &trunc(&name, 14),
+                                &format!("{} sockets  ·  PID {}", cnt, pid),
+                                true,
+                                p,
+                            ) {
+                                act.jump_pid = Some(pid);
+                            }
+                        }
+                    }
+                }
+                ChassisPart::FrontFans | ChassisPart::RearFan => {
+                    section_head(ui, "COOLING FANS", if ja { "冷却ファン" } else { "Cooling Fans" }, p);
+                    ui.add_space(4.0);
+                    for f in &tp.fans {
+                        let val = match (f.rpm, f.pct) {
+                            (Some(r), Some(pct)) => format!("{} RPM ({:.0}%)", r, pct),
+                            (Some(r), None) => format!("{} RPM", r),
+                            (None, Some(pct)) => format!("{:.0}%", pct),
+                            (None, None) => "—".into(),
+                        };
+                        catalog_row(ui, &trunc(&f.label, 14), &val, false, p);
+                    }
+                    ui.add_space(8.0);
+                    section_head(ui, "TEMPERATURES", if ja { "各部温度" } else { "Temperatures" }, p);
+                    ui.add_space(4.0);
+                    for t in &tp.temps {
+                        catalog_row(ui, &trunc(&t.label, 14), &format!("{:.1} °C", t.temp_c), false, p);
+                    }
+                }
+            }
+        });
+        return;
+    }
+
+    // B) Default Overview when NO part is selected: System Summary + Active Media + Wake Source + Errors
+    adaptive_section_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        section_head(ui, "SYSTEM SUMMARY", if ja { "システム概要" } else { "System Summary" }, p);
+        ui.add_space(5.0);
+        rule(ui, p);
+        if !snap.detected_model.is_empty() {
+            catalog_row(ui, if ja { "機種" } else { "MODEL" }, &snap.detected_model, false, p);
+        }
+        catalog_row(ui, if ja { "形状" } else { "FORM" }, chassis_form.resolve().label(ja), false, p);
+        catalog_row(ui, "CPU", &format!("{:.1}%  ·  {:.0}°C  ·  {} MHz", snap.cpu_total_pct, tp.cpu_temp_c, snap.cpu_freq_mhz), false, p);
+        catalog_row(ui, "GPU", &format!("{:.1}%  ·  {}°C", gpu.util_pct, gpu.temp_c.map(|v| format!("{:.0}", v)).unwrap_or_else(|| "—".into())), false, p);
+        catalog_row(ui, if ja { "メモリ" } else { "MEMORY" }, &format!("{:.1} / {:.1} GB", snap.ram_used_gb, snap.ram_total_gb), false, p);
+        catalog_row(ui, if ja { "消費電力" } else { "POWER" }, &format!("{:.0} W  ·  ¥{:.2}/h", tp.total_watts, yen_h), false, p);
+        catalog_row(ui, if ja { "稼働時間" } else { "UPTIME" }, &format_duration(snap.uptime_secs), false, p);
+    });
+
+    ui.add_space(10.0);
+
+    // Camera / Microphone Active Access Monitor
+    adaptive_section_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            section_head(ui, "MEDIA ACCESS", if ja { "マイク・カメラ利用状況" } else { "Mic & Camera Access" }, p);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if compact_btn(ui, if ja { "オーディオ →" } else { "AUDIO →" }, p) {
+                    state.category = DeviceCategory::Audio;
+                }
+            });
+        });
+        ui.add_space(5.0);
+        rule(ui, p);
+        ui.add_space(4.0);
+        if inv.media_usage.is_empty() {
+            ui.label(
+                RichText::new(if ja { "現在マイク・カメラを使用中のアプリはありません" } else { "No apps currently using Mic or Camera" })
+                    .size(10.5)
+                    .color(p.ink_dim),
+            );
+        } else {
+            for m in &inv.media_usage {
+                let kind_lbl = match m.kind {
+                    MediaDeviceKind::Microphone => if ja { "● マイク" } else { "● MIC" },
+                    MediaDeviceKind::Camera => if ja { "● カメラ" } else { "● CAM" },
+                };
+                let pid = find_matching_pid(snap, &m.exe_hint, &m.app_name);
+                let right_text = if let Some(pid_v) = pid {
+                    format!("{}  ·  PID {}", m.app_name, pid_v)
+                } else {
+                    m.app_name.clone()
+                };
+                if catalog_row(ui, kind_lbl, &right_text, pid.is_some(), p) {
+                    if let Some(pid_v) = pid {
+                        act.jump_pid = Some(pid_v);
+                    }
+                }
+            }
+        }
+    });
+
+    ui.add_space(10.0);
+
+    // Last Wake Source & Wake-Armed Devices
+    adaptive_section_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            section_head(ui, "WAKE SOURCE", if ja { "スリープ解除" } else { "Wake Source" }, p);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !inv.wake_report.wake_armed_devices.is_empty() {
+                    let toggle_lbl = if state.wake_armed_expanded {
+                        if ja { "許可機器を隠す" } else { "HIDE ARMED" }
+                    } else if ja {
+                        "許可機器を表示"
+                    } else {
+                        "SHOW ARMED"
+                    };
+                    if compact_btn(ui, toggle_lbl, p) {
+                        state.wake_armed_expanded = !state.wake_armed_expanded;
+                    }
+                }
+            });
+        });
+        ui.add_space(5.0);
+        rule(ui, p);
+        let summary = if inv.wake_report.last_wake_summary.is_empty() {
+            if ja { "取得中..." } else { "Scanning..." }.to_string()
+        } else {
+            inv.wake_report.last_wake_summary.clone()
+        };
+        if catalog_row(ui, if ja { "前回の解除" } else { "LAST WAKE" }, &summary, true, p) {
+            ctx.copy_text(summary);
+            act.toast = Some(if ja { "スリープ解除情報をコピーしました" } else { "COPIED WAKE INFO" }.into());
+        }
+        catalog_row(
+            ui,
+            if ja { "解除許可機器" } else { "WAKE ARMED" },
+            &if ja {
+                format!("{} 件", inv.wake_report.wake_armed_devices.len())
+            } else {
+                format!("{} devices", inv.wake_report.wake_armed_devices.len())
+            },
+            false,
+            p,
+        );
+        if state.wake_armed_expanded && !inv.wake_report.wake_armed_devices.is_empty() {
+            ui.add_space(4.0);
+            for dev in inv.wake_report.wake_armed_devices.iter().take(12) {
+                if catalog_row(ui, "·", &trunc(dev, 34), true, p) {
+                    ctx.copy_text(dev.clone());
+                    act.toast = Some(if ja { "機器名をコピーしました" } else { "COPIED DEVICE" }.into());
+                }
+            }
+        }
+    });
+
+    // Hardware Problem Devices — ONLY shown when actual hardware errors exist!
+    if !inv.problem_devices.is_empty() {
+        ui.add_space(10.0);
+        adaptive_section_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if ja {
+                        format!("異常デバイス ({})", inv.problem_devices.len())
+                    } else {
+                        format!("DEVICE ERRORS ({})", inv.problem_devices.len())
+                    })
+                    .size(12.5)
+                    .strong()
+                    .color(p.danger),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if compact_btn(ui, if ja { "デバイスマネージャー" } else { "DEV MGMT" }, p) {
+                        open_device_manager();
+                    }
+                });
+            });
+            ui.add_space(5.0);
+            rule(ui, p);
+            for err in inv.problem_devices.iter().take(6) {
+                if catalog_row(
+                    ui,
+                    &trunc(&err.class_name, 12),
+                    &format!("{}  ·  {}", trunc(&err.name, 22), err.problem_label),
+                    true,
+                    p,
+                ) {
+                    if let Some(cat) = err.category {
+                        state.category = cat;
+                    } else {
+                        open_device_manager();
+                    }
+                }
+            }
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -904,17 +1916,44 @@ fn render_tab_bluetooth(
 }
 
 // ---------------------------------------------------------------------------
-// 4. AUDIO WORKBENCH: L / R / Stereo Sine-Wave Channel Tester + Split Output/Input Decks
+// 4. AUDIO WORKBENCH: L / R / Stereo Sine-Wave Channel Tester + Active Mic Apps + Split Decks
 // ---------------------------------------------------------------------------
+#[allow(clippy::too_many_arguments)]
 fn render_tab_audio(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
+    snap: &MonitorSnapshot,
     inv: &DeviceInventoryShared,
     state: &mut DevicesWorkbenchState,
     ja: bool,
     p: &Palette,
     act: &mut DevicesAction,
 ) {
+    // Active Microphone Usage Strip (only shown when an app is currently holding the microphone)
+    let mic_apps: Vec<_> = inv
+        .media_usage
+        .iter()
+        .filter(|m| m.kind == MediaDeviceKind::Microphone)
+        .collect();
+    if !mic_apps.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            for m in mic_apps {
+                let lbl = if ja {
+                    format!("● マイク使用中: {}", trunc(&m.app_name, 22))
+                } else {
+                    format!("● MIC ACTIVE: {}", trunc(&m.app_name, 22))
+                };
+                if signal_pill(ui, &lbl, p.warn, p) {
+                    if let Some(pid) = find_matching_pid(snap, &m.exe_hint, &m.app_name) {
+                        act.jump_pid = Some(pid);
+                    }
+                }
+            }
+        });
+        ui.add_space(8.0);
+    }
+
     // Top Interactive Stereo L / R Channel Sound Test Bench
     adaptive_section_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());

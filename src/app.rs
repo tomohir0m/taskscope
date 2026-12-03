@@ -1,5 +1,4 @@
-use crate::chassis::{draw_chassis_stage, ChassisContext, ChassisPart};
-use crate::devices::{trigger_device_scan, DeviceCategory, DeviceInventoryShared};
+use crate::devices::{trigger_device_scan, DeviceInventoryShared};
 use crate::devices_ui::{
     render_dead_pixel_overlay, render_devices_workbench, DevicesWorkbenchState,
 };
@@ -15,7 +14,7 @@ use crate::monitor::{
     set_window_borderless, set_window_click_through, set_window_opacity, set_window_topmost,
     spawn_monitor_worker, suspend_process, trim_process_working_set, FileLockerInfo, LifecycleKind,
     MonitorShared, MonitorSnapshot, PickedWindowInfo, ProcessEntry, ProcessExtraDetails,
-    ProcessPriority, SystemHistoryPoint, WakeLockReport,
+    ProcessPriority, WakeLockReport,
 };
 use crate::store::{ChassisFormFactor, Language, PerfVizMode, PersistedStore, RefreshRate};
 use crate::theme::{
@@ -32,7 +31,7 @@ use egui::{
     Align, Align2, Color32, FontId, Key, Layout, Pos2, Rect, RichText, Rounding, ScrollArea, Sense,
     Stroke, TextEdit, Vec2, ViewportCommand, WindowLevel,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,7 +39,6 @@ use std::time::{Duration, Instant};
 enum ActiveTab {
     Processes,
     Performance,
-    Hardware,
     Devices,
     Startup,
     Diagnostics,
@@ -53,7 +51,6 @@ impl ActiveTab {
             match self {
                 Self::Processes => "プロセス",
                 Self::Performance => "パフォーマンス",
-                Self::Hardware => "ハードウェア",
                 Self::Devices => "機器・アダプタ",
                 Self::Startup => "スタートアップ",
                 Self::Diagnostics => "診断",
@@ -63,7 +60,6 @@ impl ActiveTab {
             match self {
                 Self::Processes => "Processes",
                 Self::Performance => "Performance",
-                Self::Hardware => "Hardware",
                 Self::Devices => "Devices",
                 Self::Startup => "Startup apps",
                 Self::Diagnostics => "Diagnostics",
@@ -73,7 +69,6 @@ impl ActiveTab {
             match self {
                 Self::Processes => "PROCESSES",
                 Self::Performance => "PERFORMANCE",
-                Self::Hardware => "HARDWARE",
                 Self::Devices => "DEVICES",
                 Self::Startup => "STARTUP",
                 Self::Diagnostics => "DIAGNOSTICS",
@@ -86,7 +81,6 @@ impl ActiveTab {
         match self {
             Self::Processes => 0,
             Self::Performance => 1,
-            Self::Hardware => 6,
             Self::Devices => 7,
             Self::Startup => 3,
             Self::Diagnostics => 4,
@@ -98,7 +92,6 @@ impl ActiveTab {
         &[
             Self::Processes,
             Self::Performance,
-            Self::Hardware,
             Self::Devices,
             Self::Startup,
             Self::Diagnostics,
@@ -243,7 +236,6 @@ pub struct TaskscopeApp {
     // Diagnostics & Performance state
     diag_tab: DiagSubTab,
     selected_freeze_id: Option<u64>,
-    selected_chassis_part: Option<ChassisPart>,
     spike_metric: SpikeMetric,
     selected_spike_idx: Option<usize>,
     lifecycle_filter: LifecycleFilter,
@@ -331,7 +323,6 @@ impl TaskscopeApp {
             modified_windows: HashMap::new(),
             diag_tab: DiagSubTab::Freeze,
             selected_freeze_id: None,
-            selected_chassis_part: None,
             spike_metric: SpikeMetric::Cpu,
             selected_spike_idx: None,
             lifecycle_filter: LifecycleFilter::All,
@@ -1375,33 +1366,6 @@ impl eframe::App for TaskscopeApp {
                                 self.render_performance_inspector(ui, snap, &p);
                             });
                     }
-                    ActiveTab::Hardware => {
-                        if !p.is_fluent {
-                            ui.painter().rect_filled(right_rect, Rounding::ZERO, p.surface);
-                            ui.painter().line_segment(
-                                [Pos2::new(split_x, full_rect.min.y), Pos2::new(split_x, full_rect.max.y)],
-                                Stroke::new(1.0_f32, p.hairline),
-                            );
-                        }
-
-                        let mut left_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(left_rect.shrink2(Vec2::new(18.0, 14.0)))
-                                .layout(Layout::top_down(Align::LEFT)),
-                        );
-                        self.render_hardware_stage(&mut left_ui, ctx, snap, &p);
-
-                        let mut right_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(right_rect.shrink2(Vec2::new(18.0, 14.0)))
-                                .layout(Layout::top_down(Align::LEFT)),
-                        );
-                        ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(&mut right_ui, |ui| {
-                                self.render_hardware_inspector(ui, ctx, snap, &history, &p);
-                            });
-                    }
                     ActiveTab::Devices => {
                         let mut full_ui = ui.new_child(
                             egui::UiBuilder::new()
@@ -1412,15 +1376,26 @@ impl eframe::App for TaskscopeApp {
                             &mut full_ui,
                             ctx,
                             snap,
+                            &history,
+                            self.store.settings.chassis_form,
+                            self.store.settings.electricity_yen_per_kwh,
                             &self.device_inv,
                             &mut self.devices_wb,
                             ja,
                             &p,
                         );
+                        if res.hover_telemetry.is_some() {
+                            self.hover_telemetry = res.hover_telemetry;
+                        }
                         if let Some(pid) = res.jump_pid {
                             self.selected_pid = Some(pid);
                             self.tab = ActiveTab::Processes;
                             self.notify(format!("PID {} を開きました", pid));
+                        }
+                        if let Some(pmode) = res.jump_perf_mode {
+                            self.store.settings.perf_mode = pmode;
+                            self.store.save();
+                            self.tab = ActiveTab::Performance;
                         }
                         if let Some(msg) = res.toast {
                             self.notify(msg);
@@ -1573,7 +1548,6 @@ impl TaskscopeApp {
                     let tab_w = if ja {
                         match tab {
                             ActiveTab::Performance | ActiveTab::Devices | ActiveTab::Startup => 88.0,
-                            ActiveTab::Hardware => 78.0,
                             ActiveTab::Diagnostics => 48.0,
                             _ => 68.0,
                         }
@@ -3095,449 +3069,6 @@ impl TaskscopeApp {
                     p,
                 );
             }
-        });
-    }
-
-    // -----------------------------------------------------------------------
-    // TAB 3: HARDWARE (Top-Level Interactive Visual Cutaway + Focused Part Inspector)
-    // -----------------------------------------------------------------------
-    fn render_hardware_stage(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        snap: &MonitorSnapshot,
-        p: &Palette,
-    ) {
-        let ja = self.ja();
-        let (drives, net_adapters) = self
-            .device_inv
-            .lock()
-            .map(|d| (d.physical_drives.clone(), d.net_adapters.clone()))
-            .unwrap_or_default();
-
-        let size = ui.available_size();
-        let (rect, resp) = ui.allocate_exact_size(
-            Vec2::new(size.x.max(260.0), size.y.max(260.0)),
-            Sense::click(),
-        );
-        let painter = ui.painter_at(rect);
-        let hover_pos = resp.hover_pos();
-        let clicked_pos = if resp.clicked() {
-            resp.interact_pointer_pos().or(hover_pos)
-        } else {
-            None
-        };
-
-        let anim_time = ui.input(|i| i.time);
-        ctx.request_repaint_after(Duration::from_millis(33));
-
-        let cctx = ChassisContext {
-            snap,
-            drives: &drives,
-            net_adapters: &net_adapters,
-            yen_per_kwh: self.store.settings.electricity_yen_per_kwh,
-            anim_time,
-            selected_part: self.selected_chassis_part,
-            hover_pos,
-            clicked_pos,
-            ja,
-            p,
-        };
-        let inter = draw_chassis_stage(&painter, rect, self.store.settings.chassis_form, &cctx);
-        self.hover_telemetry = inter.hover_telemetry;
-        if inter.hovered_part.is_some() {
-            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if let Some(part) = inter.clicked_part {
-            if self.selected_chassis_part == Some(part) {
-                self.selected_chassis_part = None;
-            } else {
-                self.selected_chassis_part = Some(part);
-            }
-        }
-    }
-
-    fn render_hardware_inspector(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        snap: &MonitorSnapshot,
-        history: &VecDeque<SystemHistoryPoint>,
-        p: &Palette,
-    ) {
-        let ja = self.ja();
-        let gpu = &snap.gpu;
-        let tp = &snap.thermal_power;
-        let rate = self.store.settings.electricity_yen_per_kwh;
-        let yen_h = (tp.total_watts as f64 / 1000.0) * rate as f64;
-        let (drives, net_adapters) = self
-            .device_inv
-            .lock()
-            .map(|d| (d.physical_drives.clone(), d.net_adapters.clone()))
-            .unwrap_or_default();
-
-        // If a specific component is clicked, display ONLY that component's deep-dive!
-        if let Some(part) = self.selected_chassis_part {
-            adaptive_section_frame(p).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(part.label(ja))
-                            .size(15.0)
-                            .strong()
-                            .color(p.ink),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if compact_btn(ui, if ja { "× 閉じる" } else { "× CLOSE" }, p) {
-                            self.selected_chassis_part = None;
-                        }
-                        if part == ChassisPart::Network {
-                            if compact_btn(ui, if ja { "ネットワークへ →" } else { "NETWORK →" }, p) {
-                                self.tab = ActiveTab::Devices;
-                                self.devices_wb.category = DeviceCategory::Network;
-                            }
-                        } else if let Some(target) = part.target_perf_mode() {
-                            if compact_btn(ui, if ja { "グラフ詳細 →" } else { "DETAILS →" }, p) {
-                                self.store.settings.perf_mode = target;
-                                self.store.save();
-                                self.tab = ActiveTab::Performance;
-                            }
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-                rule(ui, p);
-                ui.add_space(6.0);
-
-                match part {
-                    ChassisPart::Cpu => {
-                        let cpu_vals: Vec<f32> = history.iter().map(|h| h.cpu_pct).collect();
-                        draw_mini_sparkline(
-                            ui,
-                            if ja { "CPU 使用率推移" } else { "CPU LOAD" },
-                            &format!("{:.1}%", snap.cpu_total_pct),
-                            &cpu_vals,
-                            100.0,
-                            p,
-                        );
-                        ui.add_space(8.0);
-                        catalog_row(ui, if ja { "モデル" } else { "MODEL" }, &snap.cpu_brand, true, p);
-                        catalog_row(
-                            ui,
-                            if ja { "コア / スレッド" } else { "CORES" },
-                            &format!("{} 物理 / {} 論理", snap.physical_cores, snap.logical_cores),
-                            false,
-                            p,
-                        );
-                        catalog_row(
-                            ui,
-                            if ja { "動作クロック" } else { "CLOCK" },
-                            &format!("{} MHz ({:.2} GHz)", snap.cpu_freq_mhz, snap.cpu_freq_mhz as f64 / 1000.0),
-                            false,
-                            p,
-                        );
-                        catalog_row(
-                            ui,
-                            if ja { "温度" } else { "TEMP" },
-                            &format!("{:.1} °C", tp.cpu_temp_c),
-                            false,
-                            p,
-                        );
-                        catalog_row(
-                            ui,
-                            if ja { "消費電力" } else { "POWER" },
-                            &format!("{:.1} W", tp.cpu_watts),
-                            false,
-                            p,
-                        );
-                        if tp.cpu_fan_rpm > 0 {
-                            catalog_row(
-                                ui,
-                                if ja { "冷却ファン" } else { "COOLER" },
-                                &format!("{} RPM", tp.cpu_fan_rpm),
-                                false,
-                                p,
-                            );
-                        }
-
-                        ui.add_space(10.0);
-                        section_heading(ui, "TOP CPU PROCESSES", if ja { "CPU 上位プロセス" } else { "Top CPU Processes" }, p);
-                        ui.add_space(4.0);
-                        let mut by_cpu: Vec<_> = snap.processes.iter().collect();
-                        by_cpu.sort_by(|a, b| b.cpu_pct.partial_cmp(&a.cpu_pct).unwrap_or(std::cmp::Ordering::Equal));
-                        for pr in by_cpu.iter().take(5) {
-                            if catalog_row(
-                                ui,
-                                &truncate_str(&pr.name, 14),
-                                &format!("{:.1}%  ·  {:.0} MB  ·  PID {}", pr.cpu_pct, pr.memory_mb, pr.pid),
-                                true,
-                                p,
-                            ) {
-                                self.selected_pid = Some(pr.pid);
-                                self.tab = ActiveTab::Processes;
-                            }
-                        }
-                    }
-                    ChassisPart::Gpu => {
-                        let gpu_vals: Vec<f32> = history.iter().map(|h| h.gpu_pct).collect();
-                        draw_mini_sparkline(
-                            ui,
-                            if ja { "GPU 使用率推移" } else { "GPU LOAD" },
-                            &format!("{:.1}%", gpu.util_pct),
-                            &gpu_vals,
-                            100.0,
-                            p,
-                        );
-                        ui.add_space(8.0);
-                        if catalog_row(ui, if ja { "モデル" } else { "MODEL" }, &gpu.name, true, p) {
-                            ctx.copy_text(gpu.name.clone());
-                            self.notify(if ja { "GPU 名をコピーしました" } else { "COPIED GPU NAME" });
-                        }
-                        if gpu.vram_total_mb > 0.0 {
-                            let vp = (gpu.vram_used_mb / gpu.vram_total_mb * 100.0).clamp(0.0, 100.0);
-                            catalog_row(
-                                ui,
-                                "VRAM",
-                                &format!("{:.0} / {:.0} MB ({:.1}%)", gpu.vram_used_mb, gpu.vram_total_mb, vp),
-                                false,
-                                p,
-                            );
-                        }
-                        catalog_row(
-                            ui,
-                            if ja { "エンジン" } else { "ENGINES" },
-                            &format!(
-                                "3D {:.0}% · Copy {:.0}% · Dec {:.0}% · Enc {:.0}%",
-                                gpu.engine_3d_pct, gpu.engine_copy_pct, gpu.engine_decode_pct, gpu.engine_encode_pct
-                            ),
-                            false,
-                            p,
-                        );
-                        if let (Some(c), Some(m)) = (gpu.clock_core_mhz, gpu.clock_mem_mhz) {
-                            catalog_row(ui, if ja { "クロック" } else { "CLOCKS" }, &format!("Core {} MHz · Mem {} MHz", c, m), false, p);
-                        }
-                        if let Some(t) = gpu.temp_c {
-                            catalog_row(ui, if ja { "温度" } else { "TEMP" }, &format!("{:.0} °C", t), false, p);
-                        }
-                        if let Some(f) = gpu.fan_pct {
-                            catalog_row(ui, if ja { "ファン" } else { "FAN" }, &format!("{:.0}%", f), false, p);
-                        }
-                        let pwr_s = match (gpu.power_w, gpu.power_limit_w) {
-                            (Some(w), Some(l)) => format!("{:.1} W / 上限 {:.0} W", w, l),
-                            (Some(w), None) => format!("{:.1} W", w),
-                            _ => format!("{:.1} W", tp.gpu_watts),
-                        };
-                        catalog_row(ui, if ja { "消費電力" } else { "POWER" }, &pwr_s, false, p);
-                        if let Some(drv) = &gpu.driver_version {
-                            let pcie = match (gpu.pcie_gen, gpu.pcie_width) {
-                                (Some(g), Some(w)) => format!("  ·  PCIe {}.0 x{}", g, w),
-                                _ => String::new(),
-                            };
-                            catalog_row(ui, if ja { "ドライバ" } else { "DRIVER" }, &format!("{}{}", drv, pcie), false, p);
-                        }
-
-                        ui.add_space(10.0);
-                        section_heading(ui, "TOP GPU PROCESSES", if ja { "GPU 上位プロセス" } else { "Top GPU Processes" }, p);
-                        ui.add_space(4.0);
-                        let mut by_gpu: Vec<_> = snap
-                            .processes
-                            .iter()
-                            .filter(|pr| pr.gpu_pct > 0.05 || pr.gpu_mem_mb >= 1.0)
-                            .collect();
-                        by_gpu.sort_by(|a, b| {
-                            b.gpu_pct
-                                .partial_cmp(&a.gpu_pct)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                                .then_with(|| b.gpu_mem_mb.partial_cmp(&a.gpu_mem_mb).unwrap_or(std::cmp::Ordering::Equal))
-                        });
-                        if by_gpu.is_empty() {
-                            ui.label(RichText::new(if ja { "稼働中の GPU プロセスなし" } else { "No active GPU processes" }).size(10.5).color(p.ink_dim));
-                        } else {
-                            for pr in by_gpu.iter().take(5) {
-                                if catalog_row(
-                                    ui,
-                                    &truncate_str(&pr.name, 14),
-                                    &format!("GPU {:.1}%  ·  VRAM {:.0} MB", pr.gpu_pct, pr.gpu_mem_mb),
-                                    true,
-                                    p,
-                                ) {
-                                    self.selected_pid = Some(pr.pid);
-                                    self.tab = ActiveTab::Processes;
-                                }
-                            }
-                        }
-                    }
-                    ChassisPart::Ram => {
-                        let ram_vals: Vec<f32> = history.iter().map(|h| h.ram_pct).collect();
-                        let ram_pct = if snap.ram_total_gb > 0.0 {
-                            snap.ram_used_gb / snap.ram_total_gb * 100.0
-                        } else {
-                            0.0
-                        };
-                        draw_mini_sparkline(
-                            ui,
-                            if ja { "メモリ使用率推移" } else { "MEMORY LOAD" },
-                            &format!("{:.1}%", ram_pct),
-                            &ram_vals,
-                            100.0,
-                            p,
-                        );
-                        ui.add_space(8.0);
-                        catalog_row(ui, if ja { "使用中 / 合計" } else { "USED / TOTAL" }, &format!("{:.2} / {:.2} GB ({:.1}%)", snap.ram_used_gb, snap.ram_total_gb, ram_pct), false, p);
-                        catalog_row(ui, if ja { "空きメモリ" } else { "AVAILABLE" }, &format!("{:.2} GB", (snap.ram_total_gb - snap.ram_used_gb).max(0.0)), false, p);
-                        catalog_row(ui, if ja { "スワップ" } else { "SWAP" }, &format!("{:.2} / {:.2} GB", snap.swap_used_gb, snap.swap_total_gb), false, p);
-
-                        ui.add_space(10.0);
-                        section_heading(ui, "TOP MEMORY PROCESSES", if ja { "メモリ上位プロセス" } else { "Top Memory Processes" }, p);
-                        ui.add_space(4.0);
-                        let mut by_mem: Vec<_> = snap.processes.iter().collect();
-                        by_mem.sort_by(|a, b| b.memory_mb.partial_cmp(&a.memory_mb).unwrap_or(std::cmp::Ordering::Equal));
-                        for pr in by_mem.iter().take(6) {
-                            if catalog_row(
-                                ui,
-                                &truncate_str(&pr.name, 14),
-                                &format!("{:.1} MB  ·  PID {}", pr.memory_mb, pr.pid),
-                                true,
-                                p,
-                            ) {
-                                self.selected_pid = Some(pr.pid);
-                                self.tab = ActiveTab::Processes;
-                            }
-                        }
-                    }
-                    ChassisPart::Storage | ChassisPart::Hdd => {
-                        catalog_row(
-                            ui,
-                            if ja { "読込 / 書込" } else { "READ / WRITE" },
-                            &format!("R {}  ·  W {}", format_rate_kbs(snap.disk_read_kbs), format_rate_kbs(snap.disk_write_kbs)),
-                            false,
-                            p,
-                        );
-                        if !drives.is_empty() {
-                            ui.add_space(8.0);
-                            section_heading(ui, "PHYSICAL DRIVES", if ja { "搭載ドライブ" } else { "Physical Drives" }, p);
-                            ui.add_space(4.0);
-                            for d in &drives {
-                                let t = d.temp_c.map(|v| format!(" · {:.0}°C", v)).unwrap_or_default();
-                                let sz = if d.size_gb > 0.0 { format!(" · {:.0} GB", d.size_gb) } else { String::new() };
-                                catalog_row(
-                                    ui,
-                                    d.media_type.label(),
-                                    &format!("{}{}{} ({})", d.model, sz, t, d.health),
-                                    false,
-                                    p,
-                                );
-                            }
-                        }
-                        ui.add_space(8.0);
-                        section_heading(ui, "VOLUMES", if ja { "パーティション容量" } else { "Volumes" }, p);
-                        ui.add_space(4.0);
-                        for v in &snap.disks {
-                            let pct = if v.total_gb > 0.0 { v.used_gb / v.total_gb * 100.0 } else { 0.0 };
-                            catalog_row(
-                                ui,
-                                &v.mount,
-                                &format!("{:.0} / {:.0} GB ({:.0}%)  ·  {}", v.used_gb, v.total_gb, pct, v.fs),
-                                false,
-                                p,
-                            );
-                        }
-                    }
-                    ChassisPart::Psu | ChassisPart::Battery => {
-                        let w_vals: Vec<f32> = history.iter().map(|h| h.total_watts).collect();
-                        let w_max = w_vals.iter().copied().fold(250.0_f32, f32::max);
-                        draw_mini_sparkline(
-                            ui,
-                            if ja { "消費電力推移" } else { "POWER DRAW" },
-                            &format!("{:.0} W", tp.total_watts),
-                            &w_vals,
-                            w_max,
-                            p,
-                        );
-                        ui.add_space(8.0);
-                        catalog_row(ui, if ja { "総消費電力" } else { "TOTAL" }, &format!("{:.1} W", tp.total_watts), false, p);
-                        catalog_row(ui, "GPU / CPU / 他", &format!("{:.0}W / {:.0}W / {:.0}W", tp.gpu_watts, tp.cpu_watts, tp.system_misc_watts), false, p);
-                        catalog_row(ui, if ja { "電気代 (1時間)" } else { "HOURLY COST" }, &format!("¥{:.2} / h (@{:.0}円/kWh)", yen_h, rate), false, p);
-                        catalog_row(ui, if ja { "電気代 (月8h/日)" } else { "MONTHLY (8H/D)" }, &format!("¥{:.0} / 月 (¥{:.1} / 日)", yen_h * 8.0 * 30.0, yen_h * 8.0), false, p);
-                        catalog_row(ui, if ja { "セッション累計" } else { "SESSION" }, &format!("{:.2} Wh", tp.session_wh), false, p);
-                        if let Some(bp) = tp.battery_pct {
-                            catalog_row(ui, if ja { "バッテリー" } else { "BATTERY" }, &format!("{:.0}% ({})", bp, if tp.battery_charging { "充電中 / AC" } else { "バッテリー駆動" }), false, p);
-                        }
-                    }
-                    ChassisPart::Network => {
-                        catalog_row(
-                            ui,
-                            if ja { "現在速度" } else { "LIVE RATE" },
-                            &format!("↓ {}  ·  ↑ {}", format_rate_kbs(snap.net_rx_kbs), format_rate_kbs(snap.net_tx_kbs)),
-                            false,
-                            p,
-                        );
-                        catalog_row(ui, if ja { "ソケット数" } else { "SOCKETS" }, &format!("{}", snap.sockets.len()), false, p);
-                        for na in net_adapters.iter().filter(|a| a.connected).take(4) {
-                            ui.add_space(6.0);
-                            catalog_row(ui, if na.is_wifi { "Wi-Fi" } else { "有線LAN" }, &na.name, false, p);
-                            if let Some(s) = &na.ssid {
-                                let sig = na.signal_pct.map(|v| format!(" ({}%)", v)).unwrap_or_default();
-                                catalog_row(ui, "SSID", &format!("{}{}", s, sig), false, p);
-                            }
-                            if !na.ipv4.is_empty() {
-                                if catalog_row(ui, "IPv4", &na.ipv4, true, p) {
-                                    ctx.copy_text(na.ipv4.clone());
-                                    self.notify(if ja { "IPv4 をコピーしました" } else { "COPIED IPV4" });
-                                }
-                            }
-                            if !na.link_speed.is_empty() {
-                                catalog_row(ui, if ja { "リンク速度" } else { "LINK" }, &na.link_speed, false, p);
-                            }
-                            if !na.mac.is_empty() {
-                                catalog_row(ui, "MAC", &na.mac, true, p);
-                            }
-                        }
-                    }
-                    ChassisPart::FrontFans | ChassisPart::RearFan => {
-                        section_heading(ui, "COOLING FANS", if ja { "冷却ファン" } else { "Cooling Fans" }, p);
-                        ui.add_space(4.0);
-                        for f in &tp.fans {
-                            let val = match (f.rpm, f.pct) {
-                                (Some(r), Some(pct)) => format!("{} RPM ({:.0}%)", r, pct),
-                                (Some(r), None) => format!("{} RPM", r),
-                                (None, Some(pct)) => format!("{:.0}%", pct),
-                                (None, None) => "—".into(),
-                            };
-                            catalog_row(ui, &truncate_str(&f.label, 14), &val, false, p);
-                        }
-                        ui.add_space(8.0);
-                        section_heading(ui, "TEMPERATURES", if ja { "各部温度" } else { "Temperatures" }, p);
-                        ui.add_space(4.0);
-                        for t in &tp.temps {
-                            catalog_row(ui, &truncate_str(&t.label, 14), &format!("{:.1} °C", t.temp_c), false, p);
-                        }
-                    }
-                }
-            });
-            return;
-        }
-
-        // Default when NO part is selected: crisp, minimal machine summary (NO clutter!)
-        adaptive_section_frame(p).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            section_heading(
-                ui,
-                "SYSTEM SUMMARY",
-                if ja { "システム概要" } else { "System Summary" },
-                p,
-            );
-            ui.add_space(6.0);
-            rule(ui, p);
-            if !snap.detected_model.is_empty() {
-                catalog_row(ui, if ja { "機種" } else { "MODEL" }, &snap.detected_model, false, p);
-            }
-            catalog_row(ui, if ja { "形状" } else { "FORM" }, self.store.settings.chassis_form.resolve().label(ja), false, p);
-            catalog_row(ui, "CPU", &format!("{:.1}%  ·  {:.0}°C  ·  {} MHz", snap.cpu_total_pct, tp.cpu_temp_c, snap.cpu_freq_mhz), false, p);
-            catalog_row(ui, "GPU", &format!("{:.1}%  ·  {}°C", gpu.util_pct, gpu.temp_c.map(|v| format!("{:.0}", v)).unwrap_or_else(|| "—".into())), false, p);
-            catalog_row(ui, if ja { "メモリ" } else { "MEMORY" }, &format!("{:.1} / {:.1} GB", snap.ram_used_gb, snap.ram_total_gb), false, p);
-            catalog_row(ui, if ja { "消費電力" } else { "POWER" }, &format!("{:.0} W  ·  ¥{:.2}/h", tp.total_watts, yen_h), false, p);
-            catalog_row(ui, if ja { "稼働時間" } else { "UPTIME" }, &format_duration(snap.uptime_secs), false, p);
         });
     }
 
@@ -6645,11 +6176,11 @@ impl TaskscopeApp {
                                     ui.add_space(8.0);
                                     rule(ui, p);
 
-                                    setting_row(ui, if ja { "PC 形状 (ハードウェア図)" } else { "CHASSIS TYPE" }, p, |ui| {
+                                    setting_row(ui, if ja { "PC 形状 (PC本体表示)" } else { "CHASSIS TYPE" }, p, |ui| {
                                         for &ff in ChassisFormFactor::all() {
                                             if toggle_btn(ui, ff.label(ja), self.store.settings.chassis_form == ff, p) {
                                                 self.store.settings.chassis_form = ff;
-                                                self.selected_chassis_part = None;
+                                                self.devices_wb.selected_chassis_part = None;
                                                 self.store.save();
                                             }
                                         }

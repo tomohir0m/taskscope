@@ -13,6 +13,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum DeviceCategory {
+    System,
     Network,
     Usb,
     Bluetooth,
@@ -26,6 +27,7 @@ impl DeviceCategory {
     pub fn label(&self, ja: bool) -> &'static str {
         if ja {
             match self {
+                Self::System => "PC本体",
                 Self::Network => "ネットワーク",
                 Self::Usb => "USB",
                 Self::Bluetooth => "Bluetooth",
@@ -36,6 +38,7 @@ impl DeviceCategory {
             }
         } else {
             match self {
+                Self::System => "SYSTEM",
                 Self::Network => "NETWORK",
                 Self::Usb => "USB",
                 Self::Bluetooth => "BLUETOOTH",
@@ -49,6 +52,7 @@ impl DeviceCategory {
 
     pub fn all() -> &'static [DeviceCategory] {
         &[
+            Self::System,
             Self::Network,
             Self::Usb,
             Self::Bluetooth,
@@ -58,6 +62,36 @@ impl DeviceCategory {
             Self::Gaming,
         ]
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum MediaDeviceKind {
+    Microphone,
+    Camera,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaDeviceUsage {
+    pub kind: MediaDeviceKind,
+    pub app_name: String,
+    pub exe_hint: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct WakeSourceReport {
+    pub last_wake_summary: String,
+    pub last_wake_device: Option<String>,
+    pub last_wake_type: String,
+    pub wake_armed_devices: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeviceProblemEntry {
+    pub name: String,
+    pub class_name: String,
+    pub status: String,
+    pub problem_label: String,
+    pub category: Option<DeviceCategory>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +200,9 @@ pub struct DeviceInventoryShared {
     pub physical_drives: Vec<PhysicalDriveInfo>,
     pub monitors: Vec<MonitorDisplayInfo>,
     pub net_adapters: Vec<NetworkAdapterDetail>,
+    pub wake_report: WakeSourceReport,
+    pub media_usage: Vec<MediaDeviceUsage>,
+    pub problem_devices: Vec<DeviceProblemEntry>,
     pub change_log: VecDeque<DeviceChangeEvent>,
     pub ping: PingResult,
     pub initialized: bool,
@@ -563,13 +600,261 @@ fn extract_vid_pid(instance_id: &str) -> Option<String> {
     Some(format!("VID:{} PID:{}", vid, pid))
 }
 
+struct PlatformScanResult {
+    devices: Vec<DeviceEntry>,
+    drives: Vec<PhysicalDriveInfo>,
+    monitors: Vec<MonitorDisplayInfo>,
+    net_adapters: Vec<NetworkAdapterDetail>,
+    wake_report: WakeSourceReport,
+    problem_devices: Vec<DeviceProblemEntry>,
+}
+
+/// Fast native check of applications currently holding the Microphone or Camera.
 #[cfg(windows)]
-fn scan_all_devices_platform() -> (
-    Vec<DeviceEntry>,
-    Vec<PhysicalDriveInfo>,
-    Vec<MonitorDisplayInfo>,
-    Vec<NetworkAdapterDetail>,
-) {
+pub fn query_active_media_usage() -> Vec<MediaDeviceUsage> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            subkey: *const u16,
+            options: u32,
+            sam: u32,
+            result: *mut isize,
+        ) -> u32;
+        fn RegEnumKeyExW(
+            hkey: isize,
+            index: u32,
+            name: *mut u16,
+            name_len: *mut u32,
+            reserved: *mut u32,
+            class: *mut u16,
+            class_len: *mut u32,
+            last_write: *mut u8,
+        ) -> u32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: *mut u32,
+            val_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> u32;
+        fn RegCloseKey(hkey: isize) -> u32;
+    }
+
+    const KEY_READ: u32 = 0x20019;
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+
+    fn wide_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn read_qword(hkey: isize, name: &str) -> Option<u64> {
+        let wn = wide_z(name);
+        let mut ty: u32 = 0;
+        let mut buf: u64 = 0;
+        let mut len: u32 = 8;
+        let rc = RegQueryValueExW(
+            hkey,
+            wn.as_ptr(),
+            std::ptr::null_mut(),
+            &mut ty,
+            (&mut buf as *mut u64).cast::<u8>(),
+            &mut len,
+        );
+        if rc == 0 && len == 8 {
+            Some(buf)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn enum_subkeys(hkey: isize) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut idx = 0u32;
+        let mut buf = [0u16; 512];
+        loop {
+            let mut len = buf.len() as u32;
+            let rc = RegEnumKeyExW(
+                hkey,
+                idx,
+                buf.as_mut_ptr(),
+                &mut len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if rc != 0 {
+                break;
+            }
+            out.push(String::from_utf16_lossy(&buf[..len as usize]));
+            idx += 1;
+            if idx > 512 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn clean_consent_app(raw: &str, non_packaged: bool) -> (String, String) {
+        if non_packaged {
+            let path = raw.replace('#', "\\");
+            let exe = path
+                .rsplit('\\')
+                .next()
+                .unwrap_or(&path)
+                .to_string();
+            let display = exe
+                .strip_suffix(".exe")
+                .or_else(|| exe.strip_suffix(".EXE"))
+                .unwrap_or(&exe)
+                .to_string();
+            (display, exe)
+        } else {
+            // Packaged UWP name like Microsoft.WindowsCamera_8wekyb3d8bbwe
+            let base = raw.split('_').next().unwrap_or(raw);
+            let display = base.rsplit('.').next().unwrap_or(base).to_string();
+            (display, base.to_string())
+        }
+    }
+
+    unsafe fn scan_consent_root(
+        root: isize,
+        path: &str,
+        kind: MediaDeviceKind,
+        non_packaged: bool,
+        seen: &mut HashSet<(u8, String)>,
+        out: &mut Vec<MediaDeviceUsage>,
+    ) {
+        let wp = wide_z(path);
+        let mut hkey: isize = 0;
+        if RegOpenKeyExW(root, wp.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return;
+        }
+        let subs = enum_subkeys(hkey);
+        for sub in subs {
+            if !non_packaged && sub.eq_ignore_ascii_case("NonPackaged") {
+                continue;
+            }
+            let wsub = wide_z(&sub);
+            let mut child: isize = 0;
+            if RegOpenKeyExW(hkey, wsub.as_ptr(), 0, KEY_READ, &mut child) == 0 {
+                let start = read_qword(child, "LastUsedTimeStart").unwrap_or(0);
+                let stop = read_qword(child, "LastUsedTimeStop").unwrap_or(1);
+                RegCloseKey(child);
+                if start > 0 && stop == 0 {
+                    let (app_name, exe_hint) = clean_consent_app(&sub, non_packaged);
+                    let k = (if kind == MediaDeviceKind::Microphone { 0 } else { 1 }, exe_hint.to_lowercase());
+                    if seen.insert(k) {
+                        out.push(MediaDeviceUsage {
+                            kind,
+                            app_name,
+                            exe_hint,
+                        });
+                    }
+                }
+            }
+        }
+        RegCloseKey(hkey);
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let targets = [
+        (
+            MediaDeviceKind::Microphone,
+            r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone",
+            r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged",
+        ),
+        (
+            MediaDeviceKind::Camera,
+            r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam",
+            r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam\NonPackaged",
+        ),
+    ];
+
+    unsafe {
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            for (kind, base, non_pkg) in targets {
+                scan_consent_root(root, base, kind, false, &mut seen, &mut out);
+                scan_consent_root(root, non_pkg, kind, true, &mut seen, &mut out);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn query_active_media_usage() -> Vec<MediaDeviceUsage> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(res) = Command::new("pmset").args(["-g", "assertions"]).output() {
+            let text = String::from_utf8_lossy(&res.stdout);
+            let mut seen = HashSet::new();
+            for line in text.lines() {
+                let low = line.to_lowercase();
+                let kind = if low.contains("camera") || low.contains("vdcassistant") || low.contains("facetime") {
+                    Some(MediaDeviceKind::Camera)
+                } else if low.contains("audioin") || low.contains("microphone") || low.contains("coreaudiod") {
+                    Some(MediaDeviceKind::Microphone)
+                } else {
+                    None
+                };
+                if let Some(k) = kind {
+                    if let (Some(p1), Some(p2)) = (line.find('('), line.find(')')) {
+                        if p2 > p1 + 1 {
+                            let name = line[p1 + 1..p2].trim().to_string();
+                            if !name.is_empty() && name != "coreaudiod" && seen.insert((k as u8, name.to_lowercase())) {
+                                out.push(MediaDeviceUsage {
+                                    kind: k,
+                                    app_name: name.clone(),
+                                    exe_hint: name,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn refresh_media_usage(shared: Arc<Mutex<DeviceInventoryShared>>, repaint_ctx: egui::Context) {
+    thread::spawn(move || {
+        let list = query_active_media_usage();
+        if let Ok(mut st) = shared.lock() {
+            st.media_usage = list;
+        }
+        repaint_ctx.request_repaint();
+    });
+}
+
+#[allow(dead_code)]
+fn pnp_problem_label(raw: &str) -> String {
+    let up = raw.trim().to_uppercase();
+    match up.as_str() {
+        "CM_PROB_FAILED_START" | "10" => "Code 10: 起動失敗".into(),
+        "CM_PROB_NORMAL_CONFLICT" | "12" => "Code 12: リソース不足".into(),
+        "CM_PROB_NEED_RESTART" | "14" => "Code 14: 再起動が必要".into(),
+        "CM_PROB_REINSTALL" | "18" => "Code 18: ドライバ再導入".into(),
+        "CM_PROB_DISABLED" | "22" => "Code 22: 無効化".into(),
+        "CM_PROB_FAILED_INSTALL" | "28" => "Code 28: ドライバ未導入".into(),
+        "CM_PROB_FAILED_ADD" | "31" => "Code 31: 正常に動作不可".into(),
+        "CM_PROB_FAILED_DRIVER_ENTRY" | "37" => "Code 37: ドライバ初期化失敗".into(),
+        "CM_PROB_DRIVER_FAILED_LOAD" | "39" => "Code 39: ドライバ破損".into(),
+        "CM_PROB_DEVICE_REPORTED_FAILURE" | "43" => "Code 43: デバイス応答異常".into(),
+        "CM_PROB_UNSIGNED_DRIVER" | "52" => "Code 52: 署名未検証".into(),
+        "" | "CM_PROB_NONE" | "0" => "エラー".into(),
+        other => other.trim_start_matches("CM_PROB_").replace('_', " "),
+    }
+}
+
+#[cfg(windows)]
+fn scan_all_devices_platform() -> PlatformScanResult {
     let monitors = query_monitors_native();
     let ps = r#"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -639,11 +924,35 @@ foreach ($dev in $pnp) {
   $bat = if ($btMap.ContainsKey($dev.InstanceId)) { $btMap[$dev.InstanceId] } else { '' }
   Write-Output "PNP|$cls|$fn|$mfg|$st|$id|$bat"
 }
+
+# 5. Hardware Problem Devices (real hardware errors across all classes, excluding benign SoftwareComponent)
+foreach ($err in (Get-PnpDevice -PresentOnly | Where-Object { $_.Class -ne 'SoftwareComponent' -and ($_.Status -eq 'Error' -or ($_.Problem -and "$($_.Problem)" -ne 'CM_PROB_NONE' -and "$($_.Problem)" -ne '0')) })) {
+  $fn = ($err.FriendlyName -replace '[\r\n|]',' ').Trim()
+  if (-not $fn) { continue }
+  $cls = "$($err.Class)"
+  $st  = "$($err.Status)"
+  $prb = "$($err.Problem)"
+  Write-Output "PROB|$cls|$fn|$st|$prb"
+}
+
+# 6. Last Wake Source & Wake-Armed Devices
+foreach ($lw in (powercfg /lastwake 2>$null)) {
+  $t = ($lw -replace '[\r\n|]',' ').Trim()
+  if ($t) { Write-Output "LASTWAKE|$t" }
+}
+foreach ($wa in (powercfg /devicequery wake_armed 2>$null)) {
+  $t = ($wa -replace '[\r\n|]',' ').Trim()
+  if ($t -and $t -ne 'NONE' -and $t -ne 'なし') { Write-Output "WAKEARM|$t" }
+}
 "#;
 
     let mut devices = Vec::new();
     let mut drives = Vec::new();
     let mut net_adapters = Vec::new();
+    let mut problem_devices = Vec::new();
+    let mut last_wake_lines: Vec<String> = Vec::new();
+    let mut wake_armed_devices: Vec<String> = Vec::new();
+    let mut seen_wake_armed: HashSet<String> = HashSet::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
 
     // Add native monitors first (with exact Hz & Resolution!)
@@ -898,10 +1207,84 @@ foreach ($dev in $pnp) {
                         detail_lines: details,
                     });
                 }
+                "PROB" if parts.len() >= 5 => {
+                    let cls = parts[1].trim().to_string();
+                    let name = parts[2].trim().to_string();
+                    let status = parts[3].trim().to_string();
+                    let prb = parts[4].trim();
+                    let cat = match cls.as_str() {
+                        "Net" => Some(DeviceCategory::Network),
+                        "USB" => Some(DeviceCategory::Usb),
+                        "Bluetooth" => Some(DeviceCategory::Bluetooth),
+                        "AudioEndpoint" | "MEDIA" => Some(DeviceCategory::Audio),
+                        "Monitor" | "Display" => Some(DeviceCategory::Display),
+                        "Keyboard" | "Mouse" => Some(DeviceCategory::Input),
+                        "XboxComposite" => Some(DeviceCategory::Gaming),
+                        _ => None,
+                    };
+                    problem_devices.push(DeviceProblemEntry {
+                        name,
+                        class_name: cls,
+                        status,
+                        problem_label: pnp_problem_label(prb),
+                        category: cat,
+                    });
+                }
+                "LASTWAKE" if parts.len() >= 2 => {
+                    let ln = parts[1].trim().to_string();
+                    if !ln.is_empty() {
+                        last_wake_lines.push(ln);
+                    }
+                }
+                "WAKEARM" if parts.len() >= 2 => {
+                    let dev = parts[1].trim().to_string();
+                    if !dev.is_empty() && seen_wake_armed.insert(dev.clone()) {
+                        wake_armed_devices.push(dev);
+                    }
+                }
                 _ => {}
             }
         }
     }
+
+    // Parse powercfg /lastwake lines (both Japanese & English Windows)
+    let mut last_wake_type = String::new();
+    let mut last_wake_device: Option<String> = None;
+    let mut wake_count_zero = false;
+    for ln in &last_wake_lines {
+        if ln.contains("カウント - 0") || ln.contains("Count - 0") {
+            wake_count_zero = true;
+        }
+        if let Some((_, val)) = ln.split_once(':') {
+            let v = val.trim();
+            if v.is_empty() {
+                continue;
+            }
+            let key = ln.split(':').next().unwrap_or("").trim();
+            if key.eq_ignore_ascii_case("Friendly Name") || key.contains("フレンドリ名") {
+                last_wake_device = Some(v.to_string());
+            } else if (key.eq_ignore_ascii_case("Description") || key.contains("説明"))
+                && last_wake_device.is_none()
+            {
+                last_wake_device = Some(v.to_string());
+            } else if key.eq_ignore_ascii_case("Type") || key.contains("種類") {
+                last_wake_type = v.to_string();
+            }
+        }
+    }
+    let last_wake_summary = if let Some(dev) = &last_wake_device {
+        if last_wake_type.is_empty() {
+            dev.clone()
+        } else {
+            format!("{} ({})", dev, last_wake_type)
+        }
+    } else if !last_wake_type.is_empty() {
+        last_wake_type.clone()
+    } else if wake_count_zero {
+        "解除履歴なし".into()
+    } else {
+        "情報なし".into()
+    };
 
     // Sort: connected first, then category, then name
     devices.sort_by(|a, b| {
@@ -911,20 +1294,29 @@ foreach ($dev in $pnp) {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
 
-    (devices, drives, monitors, net_adapters)
+    PlatformScanResult {
+        devices,
+        drives,
+        monitors,
+        net_adapters,
+        wake_report: WakeSourceReport {
+            last_wake_summary,
+            last_wake_device,
+            last_wake_type,
+            wake_armed_devices,
+        },
+        problem_devices,
+    }
 }
 
 #[cfg(not(windows))]
-fn scan_all_devices_platform() -> (
-    Vec<DeviceEntry>,
-    Vec<PhysicalDriveInfo>,
-    Vec<MonitorDisplayInfo>,
-    Vec<NetworkAdapterDetail>,
-) {
+fn scan_all_devices_platform() -> PlatformScanResult {
     let mut devices = Vec::new();
     let mut drives = Vec::new();
     let mut monitors = Vec::new();
     let mut net_adapters = Vec::new();
+    let mut wake_report = WakeSourceReport::default();
+    let problem_devices = Vec::new();
 
     #[cfg(target_os = "macos")]
     {
@@ -1086,9 +1478,35 @@ fn scan_all_devices_platform() -> (
                 }
             }
         }
+        // 5. macOS Last Wake Source via pmset
+        if let Ok(out) = Command::new("sh")
+            .args(["-c", "pmset -g log | grep -E 'Wake from|DarkWake from' | tail -n 1"])
+            .output()
+        {
+            let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !line.is_empty() {
+                if let Some(idx) = line.find("due to ") {
+                    let reason = line[idx + 7..].split('/').next().unwrap_or("").trim().to_string();
+                    wake_report.last_wake_device = Some(reason.clone());
+                    wake_report.last_wake_summary = reason;
+                } else {
+                    wake_report.last_wake_summary = line;
+                }
+            }
+        }
+        if wake_report.last_wake_summary.is_empty() {
+            wake_report.last_wake_summary = "解除履歴なし".into();
+        }
     }
 
-    (devices, drives, monitors, net_adapters)
+    PlatformScanResult {
+        devices,
+        drives,
+        monitors,
+        net_adapters,
+        wake_report,
+        problem_devices,
+    }
 }
 
 pub fn trigger_device_scan(shared: Arc<Mutex<DeviceInventoryShared>>, repaint_ctx: egui::Context) {
@@ -1101,7 +1519,8 @@ pub fn trigger_device_scan(shared: Arc<Mutex<DeviceInventoryShared>>, repaint_ct
     repaint_ctx.request_repaint();
 
     thread::spawn(move || {
-        let (new_devices, new_drives, new_monitors, new_nets) = scan_all_devices_platform();
+        let res = scan_all_devices_platform();
+        let media = query_active_media_usage();
         if let Ok(mut st) = shared.lock() {
             if st.initialized {
                 let prev_map: HashMap<String, (String, DeviceCategory)> = st
@@ -1109,7 +1528,8 @@ pub fn trigger_device_scan(shared: Arc<Mutex<DeviceInventoryShared>>, repaint_ct
                     .iter()
                     .map(|d| (d.id.clone(), (d.name.clone(), d.category)))
                     .collect();
-                let next_map: HashMap<String, (String, DeviceCategory)> = new_devices
+                let next_map: HashMap<String, (String, DeviceCategory)> = res
+                    .devices
                     .iter()
                     .map(|d| (d.id.clone(), (d.name.clone(), d.category)))
                     .collect();
@@ -1138,10 +1558,13 @@ pub fn trigger_device_scan(shared: Arc<Mutex<DeviceInventoryShared>>, repaint_ct
                     st.change_log.pop_back();
                 }
             }
-            st.devices = new_devices;
-            st.physical_drives = new_drives;
-            st.monitors = new_monitors;
-            st.net_adapters = new_nets;
+            st.devices = res.devices;
+            st.physical_drives = res.drives;
+            st.monitors = res.monitors;
+            st.net_adapters = res.net_adapters;
+            st.wake_report = res.wake_report;
+            st.problem_devices = res.problem_devices;
+            st.media_usage = media;
             st.last_updated = Some(Local::now());
             st.scanning = false;
             st.initialized = true;
@@ -1362,6 +1785,7 @@ pub fn open_os_settings_for_category(cat: DeviceCategory) {
     #[cfg(windows)]
     {
         let uri = match cat {
+            DeviceCategory::System => "ms-settings:about",
             DeviceCategory::Network => "ms-settings:network",
             DeviceCategory::Bluetooth => "ms-settings:bluetooth",
             DeviceCategory::Audio => "ms-settings:sound",
@@ -1411,24 +1835,23 @@ mod tests {
     #[test]
     #[ignore]
     fn test_live_device_scan_windows() {
-        let (devs, drives, mons, nets) = scan_all_devices_platform();
+        let res = scan_all_devices_platform();
+        let media = query_active_media_usage();
         println!(
-            "DEVICES={} DRIVES={} MONITORS={} NETS={} HAS_BAT={}",
-            devs.len(),
-            drives.len(),
-            mons.len(),
-            nets.len(),
+            "DEVICES={} DRIVES={} MONITORS={} NETS={} PROBLEMS={} WAKE_ARMED={} MEDIA={} HAS_BAT={}",
+            res.devices.len(),
+            res.drives.len(),
+            res.monitors.len(),
+            res.net_adapters.len(),
+            res.problem_devices.len(),
+            res.wake_report.wake_armed_devices.len(),
+            media.len(),
             detect_windows_has_battery()
         );
-        for d in &drives {
-            println!("  DRIVE: {:?} {} {:.0}GB temp={:?}", d.media_type, d.model, d.size_gb, d.temp_c);
+        println!("  LAST_WAKE: {}", res.wake_report.last_wake_summary);
+        for m in &media {
+            println!("  MEDIA: {:?} {} ({})", m.kind, m.app_name, m.exe_hint);
         }
-        for m in &mons {
-            println!("  MON: {} {}x{} @{}Hz ({},{}) primary={}", m.name, m.width, m.height, m.refresh_hz, m.x, m.y, m.is_primary);
-        }
-        for n in nets.iter().filter(|n| n.connected) {
-            println!("  NET: {} wifi={} ip={} speed={} ssid={:?} sig={:?}", n.name, n.is_wifi, n.ipv4, n.link_speed, n.ssid, n.signal_pct);
-        }
-        assert!(!devs.is_empty());
+        assert!(!res.devices.is_empty());
     }
 }
