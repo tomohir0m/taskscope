@@ -11,7 +11,10 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use sysinfo::{Disks, Networks, Pid, ProcessesToUpdate, System};
+use sysinfo::{
+    CpuRefreshKind, Disks, MemoryRefreshKind, Networks, Pid, ProcessRefreshKind, ProcessesToUpdate,
+    RefreshKind, System, UpdateKind,
+};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -2167,13 +2170,13 @@ pub struct MonitorSnapshot {
 }
 
 pub struct MonitorShared {
-    pub snapshot: Option<MonitorSnapshot>,
-    pub history: VecDeque<SystemHistoryPoint>,
+    pub snapshot: Option<Arc<MonitorSnapshot>>,
+    pub history: Arc<VecDeque<SystemHistoryPoint>>,
     pub spike_frames: VecDeque<SpikeFrame>,
     pub lifecycle_events: VecDeque<ProcessLifecycleEvent>,
     pub focus_events: VecDeque<FocusEvent>,
     pub clipboard_events: VecDeque<ClipboardEvent>,
-    pub core_history: Vec<VecDeque<f32>>,
+    pub core_history: Arc<Vec<VecDeque<f32>>>,
     pub proc_history: HashMap<u32, VecDeque<(f32, f64, f32)>>,
     pub suspended_pids: HashMap<u32, bool>,
     pub alerts: VecDeque<AlertEvent>,
@@ -2182,6 +2185,9 @@ pub struct MonitorShared {
     pub force_refresh: bool,
     pub cpu_alert_pct: f32,
     pub ram_alert_pct: f32,
+    pub ui_diag_active: bool,
+    pub ui_sockets_active: bool,
+    pub ui_minimized: bool,
 }
 
 impl MonitorShared {
@@ -2206,12 +2212,12 @@ pub fn spawn_monitor_worker(
 ) -> Arc<Mutex<MonitorShared>> {
     let shared = Arc::new(Mutex::new(MonitorShared {
         snapshot: None,
-        history: VecDeque::with_capacity(MAX_HISTORY + 1),
+        history: Arc::new(VecDeque::with_capacity(MAX_HISTORY + 1)),
         spike_frames: VecDeque::with_capacity(MAX_HISTORY + 1),
         lifecycle_events: VecDeque::with_capacity(180),
         focus_events: VecDeque::with_capacity(150),
         clipboard_events: VecDeque::with_capacity(100),
-        core_history: Vec::new(),
+        core_history: Arc::new(Vec::new()),
         proc_history: HashMap::new(),
         suspended_pids: HashMap::new(),
         alerts: VecDeque::new(),
@@ -2220,24 +2226,26 @@ pub fn spawn_monitor_worker(
         force_refresh: true,
         cpu_alert_pct,
         ram_alert_pct,
+        ui_diag_active: false,
+        ui_sockets_active: false,
+        ui_minimized: false,
     }));
 
-    // Lightweight 200ms diagnostics watcher (Spawn/Exit brief flashes, Focus History, Clipboard Watch)
+    // Lightweight 300ms diagnostics watcher (Spawn/Exit brief flashes, Focus History, Clipboard Watch)
     {
         let diag_shared = shared.clone();
         let diag_ctx = repaint_ctx.clone();
         thread::spawn(move || {
             let mut known: HashMap<u32, (u32, String, String, Instant)> = HashMap::new();
             for (pid, (ppid, name)) in win_diag::fast_proc_map() {
-                let exe = query_process_image_path(pid).unwrap_or_else(|| "—".into());
-                known.insert(pid, (ppid, name, exe, Instant::now() - Duration::from_secs(60)));
+                known.insert(pid, (ppid, name, String::new(), Instant::now() - Duration::from_secs(60)));
             }
             let mut last_fg_hwnd: isize = 0;
             let mut last_clip_seq: u32 = win_diag::clipboard_seq();
 
             loop {
-                thread::sleep(Duration::from_millis(200));
-                let mut changed = false;
+                thread::sleep(Duration::from_millis(300));
+                let mut should_repaint = false;
 
                 // 1. Fast Process Lifecycle (catches brief flashes like 250ms cmd.exe!)
                 let cur = win_diag::fast_proc_map();
@@ -2345,11 +2353,11 @@ pub fn spawn_monitor_worker(
                                 st.clipboard_events.pop_back();
                             }
                         }
-                        changed = true;
+                        should_repaint = st.ui_diag_active && !st.ui_minimized;
                     }
                 }
 
-                if changed {
+                if should_repaint {
                     diag_ctx.request_repaint();
                 }
             }
@@ -2358,7 +2366,18 @@ pub fn spawn_monitor_worker(
 
     let worker_shared = shared.clone();
     thread::spawn(move || {
-        let mut sys = System::new_all();
+        let proc_refresh = ProcessRefreshKind::new()
+            .with_cpu()
+            .with_memory()
+            .with_disk_usage()
+            .with_exe(UpdateKind::OnlyIfNotSet)
+            .with_cmd(UpdateKind::OnlyIfNotSet);
+        let mut sys = System::new_with_specifics(
+            RefreshKind::new()
+                .with_cpu(CpuRefreshKind::everything())
+                .with_memory(MemoryRefreshKind::everything())
+                .with_processes(proc_refresh),
+        );
         let mut disks = Disks::new_with_refreshed_list();
         let mut networks = Networks::new_with_refreshed_list();
         let fallback_gpu_name = gl_renderer.unwrap_or_else(|| "Integrated / OpenGL GPU".into());
@@ -2366,29 +2385,39 @@ pub fn spawn_monitor_worker(
         let os_name = System::long_os_version()
             .or_else(System::name)
             .unwrap_or_else(|| "Windows".into());
+        let detected_model = detect_machine_profile().model_label.clone();
 
         let startup = collect_startup_entries();
         if let Ok(mut st) = worker_shared.lock() {
             st.startup_entries = startup;
         }
 
-        thread::sleep(Duration::from_millis(240));
+        thread::sleep(Duration::from_millis(200));
 
         let mut last_tick = Instant::now();
         let mut last_gpu_poll = Instant::now() - Duration::from_secs(10);
         let mut last_sock_poll = Instant::now() - Duration::from_secs(10);
+        let mut last_disk_list_poll = Instant::now();
         let mut last_alert_at = Instant::now() - Duration::from_secs(30);
         let mut pdh_gpu = PdhGpuCollector::new();
         let ext_sensors: Arc<Mutex<ExternalSensorDump>> =
             Arc::new(Mutex::new(ExternalSensorDump::default()));
         {
             let ext_clone = ext_sensors.clone();
+            let shared_min = worker_shared.clone();
             thread::spawn(move || loop {
+                let minimized = shared_min.lock().map(|s| s.ui_minimized).unwrap_or(false);
+                if minimized {
+                    thread::sleep(Duration::from_secs(4));
+                    continue;
+                }
                 let dump = query_external_sensors();
+                let lhm = dump.lhm_connected;
                 if let Ok(mut guard) = ext_clone.lock() {
                     *guard = dump;
                 }
-                thread::sleep(Duration::from_secs(5));
+                // Adaptive cadence: 6s when LHM live sensors are active, 18s for slow WMI/SMART fallback
+                thread::sleep(Duration::from_secs(if lhm { 6 } else { 18 }));
             });
         }
         let mut session_wh: f64 = 0.0;
@@ -2417,20 +2446,34 @@ pub fn spawn_monitor_worker(
         let mut nvidia_available = true;
 
         loop {
-            let (interval_opt, forced, cpu_thr, ram_thr) = {
+            let (interval_opt, forced, cpu_thr, ram_thr, sock_active, minimized) = {
                 let mut st = worker_shared.lock().unwrap();
                 let f = st.force_refresh;
                 st.force_refresh = false;
-                (st.refresh_interval, f, st.cpu_alert_pct, st.ram_alert_pct)
+                (
+                    st.refresh_interval,
+                    f,
+                    st.cpu_alert_pct,
+                    st.ram_alert_pct,
+                    st.ui_sockets_active,
+                    st.ui_minimized,
+                )
             };
 
+            let effective_interval = interval_opt.map(|iv| {
+                if minimized {
+                    iv.max(Duration::from_secs(3))
+                } else {
+                    iv
+                }
+            });
             let should_sample = forced
-                || interval_opt
+                || effective_interval
                     .map(|iv| last_tick.elapsed() >= iv)
                     .unwrap_or(false);
 
             if !should_sample {
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(if minimized { 250 } else { 100 }));
                 continue;
             }
 
@@ -2439,9 +2482,14 @@ pub fn spawn_monitor_worker(
 
             sys.refresh_cpu_all();
             sys.refresh_memory();
-            sys.refresh_processes(ProcessesToUpdate::All, true);
+            sys.refresh_processes_specifics(ProcessesToUpdate::All, true, proc_refresh);
             networks.refresh();
-            disks.refresh_list();
+            if last_disk_list_poll.elapsed() >= Duration::from_secs(10) || forced {
+                last_disk_list_poll = Instant::now();
+                disks.refresh_list();
+            } else {
+                disks.refresh();
+            }
 
             let cpus = sys.cpus();
             let logical_cores = cpus.len().max(1);
@@ -2550,7 +2598,12 @@ pub fn spawn_monitor_worker(
                 .collect();
             disk_list.sort_by(|a, b| a.mount.cmp(&b.mount));
 
-            if nvidia_available && last_gpu_poll.elapsed() >= Duration::from_secs(2) {
+            let gpu_cadence = if minimized {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_secs(3)
+            };
+            if nvidia_available && last_gpu_poll.elapsed() >= gpu_cadence {
                 last_gpu_poll = Instant::now();
                 match query_nvidia_smi() {
                     Some(g) => cached_gpu = g,
@@ -2568,19 +2621,31 @@ pub fn spawn_monitor_worker(
                 cached_gpu.vram_used_mb = pdh_sample.total_vram_mb;
                 cached_gpu.live_telemetry = true;
             } else if nvidia_available && cached_gpu.util_pct < 0.5 && pdh_sample.total_gpu_pct > 0.5 {
-                // Keep fresh 1s responsiveness between 2s nvidia-smi polls
+                // Keep fresh 1s responsiveness between nvidia-smi polls
                 cached_gpu.util_pct = pdh_sample.total_gpu_pct;
             }
 
-            if last_sock_poll.elapsed() >= Duration::from_secs(3) || forced {
+            let sock_cadence = if minimized {
+                Duration::from_secs(15)
+            } else if sock_active {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(8)
+            };
+            if last_sock_poll.elapsed() >= sock_cadence || forced {
                 last_sock_poll = Instant::now();
                 cached_sockets = collect_socket_briefs(&pid_name_map);
             }
 
-            let ext_dump = ext_sensors
+            let mut ext_dump = ext_sensors
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_default();
+            #[cfg(windows)]
+            if let Some((pct, chg)) = crate::devices::query_windows_battery_native() {
+                ext_dump.battery_pct = Some(pct);
+                ext_dump.battery_charging = chg;
+            }
             let thermal_power = build_thermal_power(
                 cpu_total_pct,
                 logical_cores,
@@ -2623,7 +2688,7 @@ pub fn spawn_monitor_worker(
                 updated_at: Local::now(),
                 host_name: host_name.clone(),
                 os_name: os_name.clone(),
-                detected_model: detect_machine_profile().model_label.clone(),
+                detected_model: detected_model.clone(),
                 cpu_brand,
                 cpu_freq_mhz,
                 physical_cores,
@@ -2647,23 +2712,73 @@ pub fn spawn_monitor_worker(
                 sockets: cached_sockets.clone(),
             };
 
+            // Compute Spike Replay Top-6 outside the mutex lock using partial selection (fast, zero UI lock contention!)
+            let to_sample = |p: &ProcessEntry| TopProcSample {
+                pid: p.pid,
+                name: p.name.clone(),
+                cpu_pct: p.cpu_pct,
+                memory_mb: p.memory_mb,
+                disk_kbs: p.disk_read_kbs + p.disk_write_kbs,
+                exe_path: p.exe_path.clone(),
+            };
+            let take_top_n = |mut list: Vec<&ProcessEntry>,
+                              cmp: fn(&&ProcessEntry, &&ProcessEntry) -> std::cmp::Ordering|
+             -> Vec<TopProcSample> {
+                let k = 6.min(list.len());
+                if k > 0 && list.len() > k {
+                    list.select_nth_unstable_by(k - 1, cmp);
+                    list.truncate(k);
+                }
+                list.sort_by(cmp);
+                list.into_iter().map(to_sample).collect()
+            };
+            let top_cpu = take_top_n(snap.processes.iter().collect(), |a, b| {
+                b.cpu_pct
+                    .partial_cmp(&a.cpu_pct)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let top_mem = take_top_n(snap.processes.iter().collect(), |a, b| {
+                b.memory_mb
+                    .partial_cmp(&a.memory_mb)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let top_disk = take_top_n(snap.processes.iter().collect(), |a, b| {
+                (b.disk_read_kbs + b.disk_write_kbs)
+                    .partial_cmp(&(a.disk_read_kbs + a.disk_write_kbs))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let spike_frame = SpikeFrame {
+                timestamp: snap.updated_at,
+                total_cpu: cpu_total_pct,
+                total_ram_pct: ram_pct,
+                total_disk_kbs: total_disk_read_kbs + total_disk_write_kbs,
+                top_cpu,
+                top_mem,
+                top_disk,
+            };
+            let snap_arc = Arc::new(snap);
+
             if let Ok(mut st) = worker_shared.lock() {
                 // Per-core rolling sparklines
-                if st.core_history.len() != cpu_per_core.len() {
-                    st.core_history = vec![VecDeque::with_capacity(MAX_CORE_HISTORY + 1); cpu_per_core.len()];
-                }
-                for (i, &val) in cpu_per_core.iter().enumerate() {
-                    let dq = &mut st.core_history[i];
-                    dq.push_back(val);
-                    while dq.len() > MAX_CORE_HISTORY {
-                        dq.pop_front();
+                {
+                    let ch = Arc::make_mut(&mut st.core_history);
+                    if ch.len() != cpu_per_core.len() {
+                        *ch = vec![VecDeque::with_capacity(MAX_CORE_HISTORY + 1); cpu_per_core.len()];
+                    }
+                    for (i, &val) in cpu_per_core.iter().enumerate() {
+                        let dq = &mut ch[i];
+                        dq.push_back(val);
+                        while dq.len() > MAX_CORE_HISTORY {
+                            dq.pop_front();
+                        }
                     }
                 }
 
                 // Per-process rolling sparklines (CPU %, RAM MB, GPU %)
-                let mut alive_pids: HashMap<u32, ()> = HashMap::new();
-                for p in &snap.processes {
-                    alive_pids.insert(p.pid, ());
+                let mut alive_pids: std::collections::HashSet<u32> =
+                    std::collections::HashSet::with_capacity(snap_arc.processes.len());
+                for p in &snap_arc.processes {
+                    alive_pids.insert(p.pid);
                     if p.cpu_pct >= 0.2
                         || p.gpu_pct >= 0.2
                         || p.memory_mb >= 40.0
@@ -2679,12 +2794,12 @@ pub fn spawn_monitor_worker(
                         }
                     }
                 }
-                st.proc_history.retain(|pid, _| alive_pids.contains_key(pid));
-                st.suspended_pids.retain(|pid, _| alive_pids.contains_key(pid));
+                st.proc_history.retain(|pid, _| alive_pids.contains(pid));
+                st.suspended_pids.retain(|pid, _| alive_pids.contains(pid));
 
                 if last_alert_at.elapsed() >= Duration::from_secs(10) {
                     if cpu_total_pct >= cpu_thr {
-                        let top = snap
+                        let top = snap_arc
                             .processes
                             .iter()
                             .max_by(|a, b| a.cpu_pct.partial_cmp(&b.cpu_pct).unwrap_or(std::cmp::Ordering::Equal))
@@ -2704,60 +2819,24 @@ pub fn spawn_monitor_worker(
                     }
                 }
 
-                // Build Spike Replay frame (top 5 CPU / Memory / Disk processes at this exact instant)
-                let to_sample = |p: &ProcessEntry| TopProcSample {
-                    pid: p.pid,
-                    name: p.name.clone(),
-                    cpu_pct: p.cpu_pct,
-                    memory_mb: p.memory_mb,
-                    disk_kbs: p.disk_read_kbs + p.disk_write_kbs,
-                    exe_path: p.exe_path.clone(),
-                };
-                let mut by_cpu: Vec<&ProcessEntry> = snap.processes.iter().collect();
-                by_cpu.sort_by(|a, b| {
-                    b.cpu_pct
-                        .partial_cmp(&a.cpu_pct)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                let top_cpu: Vec<TopProcSample> = by_cpu.iter().take(6).map(|p| to_sample(p)).collect();
-
-                let mut by_mem: Vec<&ProcessEntry> = snap.processes.iter().collect();
-                by_mem.sort_by(|a, b| {
-                    b.memory_mb
-                        .partial_cmp(&a.memory_mb)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                let top_mem: Vec<TopProcSample> = by_mem.iter().take(6).map(|p| to_sample(p)).collect();
-
-                let mut by_disk: Vec<&ProcessEntry> = snap.processes.iter().collect();
-                by_disk.sort_by(|a, b| {
-                    (b.disk_read_kbs + b.disk_write_kbs)
-                        .partial_cmp(&(a.disk_read_kbs + a.disk_write_kbs))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                let top_disk: Vec<TopProcSample> = by_disk.iter().take(6).map(|p| to_sample(p)).collect();
-
-                st.spike_frames.push_back(SpikeFrame {
-                    timestamp: snap.updated_at,
-                    total_cpu: cpu_total_pct,
-                    total_ram_pct: ram_pct,
-                    total_disk_kbs: total_disk_read_kbs + total_disk_write_kbs,
-                    top_cpu,
-                    top_mem,
-                    top_disk,
-                });
+                st.spike_frames.push_back(spike_frame);
                 while st.spike_frames.len() > MAX_HISTORY {
                     st.spike_frames.pop_front();
                 }
 
-                st.history.push_back(hist_pt);
-                while st.history.len() > MAX_HISTORY {
-                    st.history.pop_front();
+                {
+                    let hist = Arc::make_mut(&mut st.history);
+                    hist.push_back(hist_pt);
+                    while hist.len() > MAX_HISTORY {
+                        hist.pop_front();
+                    }
                 }
-                st.snapshot = Some(snap);
+                st.snapshot = Some(snap_arc);
             }
 
-            repaint_ctx.request_repaint();
+            if !minimized {
+                repaint_ctx.request_repaint();
+            }
         }
     });
 

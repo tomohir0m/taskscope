@@ -125,6 +125,7 @@ pub struct FreezeShared {
     pub driver_log_checked_at: Option<DateTime<Local>>,
     pub manual_trigger: bool,
     pub next_id: u64,
+    pub ui_watching: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -356,7 +357,10 @@ mod win_freeze {
     }
 
     /// Fast per-process snapshot of CPU time, Disk I/O bytes, and Page Faults.
-    pub fn sample_processes(path_cache: &mut HashMap<u32, String>) -> HashMap<u32, ProcSample> {
+    pub fn sample_processes(
+        path_cache: &mut HashMap<u32, String>,
+        resolve_paths: bool,
+    ) -> HashMap<u32, ProcSample> {
         let mut out = HashMap::with_capacity(256);
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -399,10 +403,14 @@ mod win_freeze {
                             let _ = K32GetProcessMemoryInfo(h, &mut pmc, pmc.cb);
                             CloseHandle(h);
 
-                            let exe_path = path_cache
-                                .entry(pid)
-                                .or_insert_with(|| query_process_image_path(pid).unwrap_or_else(|| "—".into()))
-                                .clone();
+                            let exe_path = if resolve_paths {
+                                path_cache
+                                    .entry(pid)
+                                    .or_insert_with(|| query_process_image_path(pid).unwrap_or_else(|| "—".into()))
+                                    .clone()
+                            } else {
+                                String::new()
+                            };
 
                             out.insert(
                                 pid,
@@ -494,10 +502,13 @@ mod win_freeze {
         None
     }
 
-    pub fn sample_processes(path_cache: &mut HashMap<u32, String>) -> HashMap<u32, ProcSample> {
+    pub fn sample_processes(
+        path_cache: &mut HashMap<u32, String>,
+        resolve_paths: bool,
+    ) -> HashMap<u32, ProcSample> {
         let mut out = HashMap::with_capacity(256);
         if let Ok(mut guard) = SYS_CELL.lock() {
-            let sys = guard.get_or_insert_with(|| System::new_all());
+            let sys = guard.get_or_insert_with(|| System::new());
             sys.refresh_processes_specifics(
                 ProcessesToUpdate::All,
                 true,
@@ -506,14 +517,18 @@ mod win_freeze {
             for (pid_obj, pr) in sys.processes() {
                 let pid = pid_obj.as_u32();
                 let name = pr.name().to_string_lossy().to_string();
-                let exe_path = path_cache
-                    .entry(pid)
-                    .or_insert_with(|| {
-                        pr.exe()
-                            .map(|p| p.to_string_lossy().to_string())
-                            .unwrap_or_default()
-                    })
-                    .clone();
+                let exe_path = if resolve_paths {
+                    path_cache
+                        .entry(pid)
+                        .or_insert_with(|| {
+                            pr.exe()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_default()
+                        })
+                        .clone()
+                } else {
+                    String::new()
+                };
                 let du = pr.disk_usage();
                 let cpu_100ns = (pr.cpu_usage() as f64 * 100_000.0) as u64;
                 out.insert(
@@ -555,30 +570,31 @@ pub fn spawn_freeze_watcher(
         driver_log_checked_at: None,
         manual_trigger: false,
         next_id: 1,
+        ui_watching: false,
     }));
 
     let worker = shared.clone();
     thread::spawn(move || {
         let self_pid = std::process::id();
         let mut path_cache: HashMap<u32, String> = HashMap::with_capacity(256);
-        let mut prev_procs = win_freeze::sample_processes(&mut path_cache);
+        let mut prev_procs = win_freeze::sample_processes(&mut path_cache, false);
         let mut prev_sys_times = win_freeze::system_times();
         let mut last_baseline = Instant::now();
         let mut last_auto_freeze = Instant::now() - Duration::from_secs(10);
         let mut bucket_peak_jitter: f32 = 0.0;
 
         loop {
-            let (enabled, threshold_ms, manual_req) = worker
+            let (enabled, threshold_ms, manual_req, ui_watching) = worker
                 .lock()
                 .map(|mut s| {
                     let m = s.manual_trigger;
                     s.manual_trigger = false;
-                    (s.enabled, s.threshold_ms, m)
+                    (s.enabled, s.threshold_ms, m, s.ui_watching)
                 })
-                .unwrap_or((true, 80, false));
+                .unwrap_or((true, 80, false, false));
 
             if !enabled && !manual_req {
-                thread::sleep(Duration::from_millis(200));
+                thread::sleep(Duration::from_millis(250));
                 last_baseline = Instant::now();
                 continue;
             }
@@ -594,7 +610,7 @@ pub fn spawn_freeze_watcher(
             }
 
             let scheduler_stall = enabled && (overshoot_ms as u64) >= threshold_ms;
-            let baseline_due = last_baseline.elapsed() >= Duration::from_millis(260);
+            let baseline_due = last_baseline.elapsed() >= Duration::from_millis(500);
 
             let mut fg_info: Option<(u32, String, String, bool, u32)> = None;
             let mut ui_hang_trigger = false;
@@ -617,7 +633,7 @@ pub fn spawn_freeze_watcher(
                     last_auto_freeze = Instant::now();
                 }
 
-                let cur_procs = win_freeze::sample_processes(&mut path_cache);
+                let cur_procs = win_freeze::sample_processes(&mut path_cache, true);
                 let cur_sys_times = win_freeze::system_times();
                 let (ram_pct, avail_ram_mb) = win_freeze::memory_pressure();
 
@@ -763,8 +779,8 @@ pub fn spawn_freeze_watcher(
                 last_baseline = Instant::now();
                 repaint_ctx.request_repaint();
             } else if baseline_due {
-                // Periodic lightweight rolling baseline + jitter telemetry update
-                prev_procs = win_freeze::sample_processes(&mut path_cache);
+                // Periodic lightweight rolling baseline + jitter telemetry update (no path lookups)
+                prev_procs = win_freeze::sample_processes(&mut path_cache, false);
                 prev_sys_times = win_freeze::system_times();
                 last_baseline = Instant::now();
 
@@ -781,7 +797,9 @@ pub fn spawn_freeze_watcher(
                     }
                 }
                 bucket_peak_jitter = 0.0;
-                repaint_ctx.request_repaint();
+                if ui_watching {
+                    repaint_ctx.request_repaint();
+                }
             }
         }
     });

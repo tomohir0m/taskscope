@@ -13,11 +13,11 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum DeviceCategory {
-    System,
     Network,
     Usb,
     Bluetooth,
     Audio,
+    Camera,
     Display,
     Input,
     Gaming,
@@ -27,22 +27,22 @@ impl DeviceCategory {
     pub fn label(&self, ja: bool) -> &'static str {
         if ja {
             match self {
-                Self::System => "PC本体",
                 Self::Network => "ネットワーク",
                 Self::Usb => "USB",
                 Self::Bluetooth => "Bluetooth",
                 Self::Audio => "オーディオ",
+                Self::Camera => "カメラ",
                 Self::Display => "ディスプレイ",
                 Self::Input => "入力デバイス",
                 Self::Gaming => "ゲーム・コントローラ",
             }
         } else {
             match self {
-                Self::System => "SYSTEM",
                 Self::Network => "NETWORK",
                 Self::Usb => "USB",
                 Self::Bluetooth => "BLUETOOTH",
                 Self::Audio => "AUDIO",
+                Self::Camera => "CAMERA",
                 Self::Display => "DISPLAY",
                 Self::Input => "INPUT",
                 Self::Gaming => "GAMING",
@@ -52,11 +52,11 @@ impl DeviceCategory {
 
     pub fn all() -> &'static [DeviceCategory] {
         &[
-            Self::System,
             Self::Network,
             Self::Usb,
             Self::Bluetooth,
             Self::Audio,
+            Self::Camera,
             Self::Display,
             Self::Input,
             Self::Gaming,
@@ -174,6 +174,7 @@ pub struct DeviceEntry {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct DeviceChangeEvent {
     pub timestamp: DateTime<Local>,
     pub added: bool,
@@ -193,8 +194,8 @@ pub struct PingResult {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct DeviceInventoryShared {
-    pub scanning: bool,
+#[allow(dead_code)]
+pub struct DeviceInventorySnapshot {
     pub last_updated: Option<DateTime<Local>>,
     pub devices: Vec<DeviceEntry>,
     pub physical_drives: Vec<PhysicalDriveInfo>,
@@ -205,7 +206,13 @@ pub struct DeviceInventoryShared {
     pub problem_devices: Vec<DeviceProblemEntry>,
     pub change_log: VecDeque<DeviceChangeEvent>,
     pub ping: PingResult,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DeviceInventoryShared {
+    pub scanning: bool,
     pub initialized: bool,
+    pub data: Arc<DeviceInventorySnapshot>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -223,9 +230,9 @@ pub struct GamepadLiveState {
     pub battery_label: String,
 }
 
-/// Fast native Windows laptop detection using `GetSystemPowerStatus` (0ms, no subprocess).
+/// Fast native Windows battery query using `GetSystemPowerStatus` (0ms, no subprocess).
 #[cfg(windows)]
-pub fn detect_windows_has_battery() -> bool {
+pub fn query_windows_battery_native() -> Option<(f32, bool)> {
     #[repr(C)]
     struct SystemPowerStatus {
         ac_line_status: u8,
@@ -248,12 +255,20 @@ pub fn detect_windows_has_battery() -> bool {
             battery_life_time: 0,
             battery_full_life_time: 0,
         };
-        if GetSystemPowerStatus(&mut s) != 0 {
-            // 128 = No system battery, 255 = Unknown status
-            return s.battery_flag != 128 && s.battery_flag != 255;
+        if GetSystemPowerStatus(&mut s) != 0 && s.battery_flag != 128 && s.battery_flag != 255 {
+            if s.battery_life_percent <= 100 {
+                let charging = s.ac_line_status == 1 || (s.battery_flag & 8) != 0;
+                return Some((s.battery_life_percent as f32, charging));
+            }
         }
     }
-    false
+    None
+}
+
+/// Fast native Windows laptop detection using `GetSystemPowerStatus` (0ms, no subprocess).
+#[cfg(windows)]
+pub fn detect_windows_has_battery() -> bool {
+    query_windows_battery_native().is_some()
 }
 
 #[cfg(not(windows))]
@@ -826,10 +841,23 @@ pub fn query_active_media_usage() -> Vec<MediaDeviceUsage> {
 pub fn refresh_media_usage(shared: Arc<Mutex<DeviceInventoryShared>>, repaint_ctx: egui::Context) {
     thread::spawn(move || {
         let list = query_active_media_usage();
+        let mut changed = false;
         if let Ok(mut st) = shared.lock() {
-            st.media_usage = list;
+            if st.data.media_usage.len() != list.len()
+                || st
+                    .data
+                    .media_usage
+                    .iter()
+                    .zip(list.iter())
+                    .any(|(a, b)| a.kind != b.kind || a.exe_hint != b.exe_hint)
+            {
+                Arc::make_mut(&mut st.data).media_usage = list;
+                changed = true;
+            }
         }
-        repaint_ctx.request_repaint();
+        if changed {
+            repaint_ctx.request_repaint();
+        }
     });
 }
 
@@ -904,9 +932,10 @@ foreach ($na in (Get-NetAdapter)) {
   Write-Output "NET|$n|$desc|$isW|$conn|$ip4|$ip6|$($na.MacAddress)|$($na.LinkSpeed)|$gw|$dns|$ssid|$sig"
 }
 
-# 4. Present PnP Devices (single fast Get-PnpDevice + single batched Bluetooth battery query)
-$classes = @('USB','Bluetooth','AudioEndpoint','MEDIA','Monitor','Keyboard','Mouse','HIDClass','XboxComposite')
-$pnp = Get-PnpDevice -Class $classes -PresentOnly
+# 4. Single-pass Present PnP Devices (reused for category list + Bluetooth battery + hardware errors!)
+$wanted = [System.Collections.Generic.HashSet[string]]::new([string[]]@('USB','Bluetooth','AudioEndpoint','MEDIA','Camera','Image','Monitor','Keyboard','Mouse','HIDClass','XboxComposite'))
+$allPnp = Get-PnpDevice -PresentOnly
+$pnp = @($allPnp | Where-Object { $wanted.Contains("$($_.Class)") })
 $btMap = @{}
 $btIds = @($pnp | Where-Object { $_.Class -eq 'Bluetooth' -and $_.Status -eq 'OK' } | Select-Object -ExpandProperty InstanceId)
 if ($btIds.Count -gt 0) {
@@ -925,8 +954,8 @@ foreach ($dev in $pnp) {
   Write-Output "PNP|$cls|$fn|$mfg|$st|$id|$bat"
 }
 
-# 5. Hardware Problem Devices (real hardware errors across all classes, excluding benign SoftwareComponent)
-foreach ($err in (Get-PnpDevice -PresentOnly | Where-Object { $_.Class -ne 'SoftwareComponent' -and ($_.Status -eq 'Error' -or ($_.Problem -and "$($_.Problem)" -ne 'CM_PROB_NONE' -and "$($_.Problem)" -ne '0')) })) {
+# 5. Hardware Problem Devices (filtered in-memory from $allPnp — zero extra WMI query!)
+foreach ($err in ($allPnp | Where-Object { $_.Class -ne 'SoftwareComponent' -and ($_.Status -eq 'Error' -or ($_.Problem -and "$($_.Problem)" -ne 'CM_PROB_NONE' -and "$($_.Problem)" -ne '0')) })) {
   $fn = ($err.FriendlyName -replace '[\r\n|]',' ').Trim()
   if (-not $fn) { continue }
   $cls = "$($err.Class)"
@@ -1136,6 +1165,17 @@ foreach ($wa in (powercfg /devicequery wake_armed 2>$null)) {
                             };
                             (DeviceCategory::Audio, sk)
                         }
+                        "Camera" | "Image" => {
+                            if name_low.contains("scanner") || name_low.contains("スキャナ") {
+                                continue;
+                            }
+                            let sk = if name_low.contains("virtual") || name_low.contains("obs") {
+                                "仮想カメラ"
+                            } else {
+                                "Webカメラ"
+                            };
+                            (DeviceCategory::Camera, sk)
+                        }
                         "Monitor" => (DeviceCategory::Display, "PnP Monitor"),
                         "Keyboard" => (DeviceCategory::Input, "キーボード"),
                         "Mouse" => (DeviceCategory::Input, "マウス"),
@@ -1217,6 +1257,7 @@ foreach ($wa in (powercfg /devicequery wake_armed 2>$null)) {
                         "USB" => Some(DeviceCategory::Usb),
                         "Bluetooth" => Some(DeviceCategory::Bluetooth),
                         "AudioEndpoint" | "MEDIA" => Some(DeviceCategory::Audio),
+                        "Camera" | "Image" => Some(DeviceCategory::Camera),
                         "Monitor" | "Display" => Some(DeviceCategory::Display),
                         "Keyboard" | "Mouse" => Some(DeviceCategory::Input),
                         "XboxComposite" => Some(DeviceCategory::Gaming),
@@ -1368,11 +1409,12 @@ fn scan_all_devices_platform() -> PlatformScanResult {
             }
         }
 
-        // 2. USB & Bluetooth & Audio via system_profiler
+        // 2. USB & Bluetooth & Audio & Camera via system_profiler
         for (dtype, cat, sk) in [
             ("SPUSBDataType", DeviceCategory::Usb, "USB"),
             ("SPBluetoothDataType", DeviceCategory::Bluetooth, "Bluetooth"),
             ("SPAudioDataType", DeviceCategory::Audio, "Audio"),
+            ("SPCameraDataType", DeviceCategory::Camera, "Camera"),
         ] {
             if let Ok(out) = Command::new("system_profiler").arg(dtype).output() {
                 let text = String::from_utf8_lossy(&out.stdout);
@@ -1522,8 +1564,10 @@ pub fn trigger_device_scan(shared: Arc<Mutex<DeviceInventoryShared>>, repaint_ct
         let res = scan_all_devices_platform();
         let media = query_active_media_usage();
         if let Ok(mut st) = shared.lock() {
-            if st.initialized {
-                let prev_map: HashMap<String, (String, DeviceCategory)> = st
+            let was_init = st.initialized;
+            let data = Arc::make_mut(&mut st.data);
+            if was_init {
+                let prev_map: HashMap<String, (String, DeviceCategory)> = data
                     .devices
                     .iter()
                     .map(|d| (d.id.clone(), (d.name.clone(), d.category)))
@@ -1536,7 +1580,7 @@ pub fn trigger_device_scan(shared: Arc<Mutex<DeviceInventoryShared>>, repaint_ct
                 let now = Local::now();
                 for (id, (name, cat)) in &next_map {
                     if !prev_map.contains_key(id) {
-                        st.change_log.push_front(DeviceChangeEvent {
+                        data.change_log.push_front(DeviceChangeEvent {
                             timestamp: now,
                             added: true,
                             name: name.clone(),
@@ -1546,7 +1590,7 @@ pub fn trigger_device_scan(shared: Arc<Mutex<DeviceInventoryShared>>, repaint_ct
                 }
                 for (id, (name, cat)) in &prev_map {
                     if !next_map.contains_key(id) {
-                        st.change_log.push_front(DeviceChangeEvent {
+                        data.change_log.push_front(DeviceChangeEvent {
                             timestamp: now,
                             added: false,
                             name: name.clone(),
@@ -1554,18 +1598,18 @@ pub fn trigger_device_scan(shared: Arc<Mutex<DeviceInventoryShared>>, repaint_ct
                         });
                     }
                 }
-                while st.change_log.len() > 40 {
-                    st.change_log.pop_back();
+                while data.change_log.len() > 40 {
+                    data.change_log.pop_back();
                 }
             }
-            st.devices = res.devices;
-            st.physical_drives = res.drives;
-            st.monitors = res.monitors;
-            st.net_adapters = res.net_adapters;
-            st.wake_report = res.wake_report;
-            st.problem_devices = res.problem_devices;
-            st.media_usage = media;
-            st.last_updated = Some(Local::now());
+            data.devices = res.devices;
+            data.physical_drives = res.drives;
+            data.monitors = res.monitors;
+            data.net_adapters = res.net_adapters;
+            data.wake_report = res.wake_report;
+            data.problem_devices = res.problem_devices;
+            data.media_usage = media;
+            data.last_updated = Some(Local::now());
             st.scanning = false;
             st.initialized = true;
         }
@@ -1584,24 +1628,25 @@ pub fn run_ping_test(
         host.trim().to_string()
     };
     if let Ok(mut st) = shared.lock() {
-        if st.ping.running {
+        if st.data.ping.running {
             return;
         }
-        let mut hist = if st.ping.host == target {
-            st.ping.history_ms.clone()
+        let data = Arc::make_mut(&mut st.data);
+        let mut hist = if data.ping.host == target {
+            data.ping.history_ms.clone()
         } else {
             VecDeque::with_capacity(24)
         };
         while hist.len() > 20 {
             hist.pop_front();
         }
-        st.ping = PingResult {
+        data.ping = PingResult {
             host: target.clone(),
             running: true,
-            latency_ms: st.ping.latency_ms,
+            latency_ms: data.ping.latency_ms,
             history_ms: hist,
             summary: format!("{} へ Ping 送信中...", target),
-            checked_at: st.ping.checked_at,
+            checked_at: data.ping.checked_at,
         };
     }
     repaint_ctx.request_repaint();
@@ -1651,14 +1696,15 @@ pub fn run_ping_test(
         };
 
         if let Ok(mut st) = shared.lock() {
-            let mut hist = st.ping.history_ms.clone();
+            let data = Arc::make_mut(&mut st.data);
+            let mut hist = data.ping.history_ms.clone();
             if let Some(ms) = lat {
                 hist.push_back(ms);
                 while hist.len() > 24 {
                     hist.pop_front();
                 }
             }
-            st.ping = PingResult {
+            data.ping = PingResult {
                 host: target,
                 running: false,
                 latency_ms: lat,
@@ -1781,14 +1827,30 @@ pub fn flush_dns_cache() -> Result<String, String> {
     }
 }
 
+pub fn open_camera_privacy_settings() {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("cmd.exe")
+            .args(["/C", "start", "", "ms-settings:privacy-webcam"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
+            .spawn();
+    }
+}
+
 pub fn open_os_settings_for_category(cat: DeviceCategory) {
     #[cfg(windows)]
     {
         let uri = match cat {
-            DeviceCategory::System => "ms-settings:about",
             DeviceCategory::Network => "ms-settings:network",
             DeviceCategory::Bluetooth => "ms-settings:bluetooth",
             DeviceCategory::Audio => "ms-settings:sound",
+            DeviceCategory::Camera => "ms-settings:camera",
             DeviceCategory::Display => "ms-settings:display",
             DeviceCategory::Usb => "ms-settings:usb",
             DeviceCategory::Input => "ms-settings:mousetouchpad",
@@ -1805,6 +1867,7 @@ pub fn open_os_settings_for_category(cat: DeviceCategory) {
             DeviceCategory::Network => "x-apple.systempreferences:com.apple.Network-Settings.extension",
             DeviceCategory::Bluetooth => "x-apple.systempreferences:com.apple.BluetoothSettings",
             DeviceCategory::Audio => "x-apple.systempreferences:com.apple.Sound-Settings.extension",
+            DeviceCategory::Camera => "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera",
             DeviceCategory::Display => "x-apple.systempreferences:com.apple.Displays-Settings.extension",
             DeviceCategory::Input => "x-apple.systempreferences:com.apple.Trackpad-Settings.extension",
             _ => "x-apple.systempreferences:com.apple.SystemProfiler.AboutExtension",

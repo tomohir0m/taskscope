@@ -609,11 +609,6 @@ foreach ($d in $disks) {
     Write-Output "DISK|$dn|$($rc.Temperature)"
   }
 }
-$bat = Get-CimInstance -ClassName Win32_Battery | Select-Object -First 1
-if ($bat) {
-  $chg = if ($bat.BatteryStatus -in @(2,6,7,8,9)) { 1 } else { 0 }
-  Write-Output "BAT|$($bat.EstimatedChargeRemaining)|$chg"
-}
 "#;
 
     let mut dump = ExternalSensorDump::default();
