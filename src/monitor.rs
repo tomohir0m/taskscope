@@ -1230,6 +1230,7 @@ pub struct TopProcSample {
     pub pid: u32,
     pub name: String,
     pub cpu_pct: f32,
+    pub gpu_pct: f32,
     pub memory_mb: f64,
     pub disk_kbs: f64,
     pub exe_path: String,
@@ -1237,11 +1238,14 @@ pub struct TopProcSample {
 
 #[derive(Debug, Clone)]
 pub struct SpikeFrame {
+    pub seq: u64,
     pub timestamp: DateTime<Local>,
     pub total_cpu: f32,
+    pub total_gpu: f32,
     pub total_ram_pct: f32,
     pub total_disk_kbs: f64,
     pub top_cpu: Vec<TopProcSample>,
+    pub top_gpu: Vec<TopProcSample>,
     pub top_mem: Vec<TopProcSample>,
     pub top_disk: Vec<TopProcSample>,
 }
@@ -1641,6 +1645,37 @@ mod win_startup {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    pub fn read_bios_post_ms() -> Option<u64> {
+        let sub_w = utf16_z(r"SYSTEM\CurrentControlSet\Control\Session Manager\Power");
+        let val_w = utf16_z("FwPOSTTime");
+        let mut hkey: isize = 0;
+        let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if rc != ERROR_SUCCESS {
+            return None;
+        }
+        let mut ty: u32 = 0;
+        let mut v: u32 = 0;
+        let mut len: u32 = 4;
+        let qrc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                (&mut v as *mut u32).cast::<u8>(),
+                &mut len,
+            )
+        };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        if qrc == ERROR_SUCCESS && len >= 4 && v > 0 && v < 600_000 {
+            Some(v as u64)
+        } else {
+            None
+        }
+    }
+
     pub fn enum_run_key(root: isize, subkey: &str) -> Vec<(String, String)> {
         let mut out = Vec::new();
         let sub_w = utf16_z(subkey);
@@ -1806,6 +1841,160 @@ pub fn set_startup_enabled(name: &str, source: &str, enabled: bool) -> Result<()
 mod win_startup {
     pub fn set_entry_enabled(_name: &str, _source: &str, _enabled: bool) -> Result<(), String> {
         Err("macOS の LaunchAgents 有効/無効切替は「システム設定 → ログイン項目」または launchctl から操作してください".into())
+    }
+}
+
+pub fn apply_boot_delays_to_startup(
+    entries: &mut [StartupEntry],
+    delays: &HashMap<String, u64>,
+) {
+    if delays.is_empty() {
+        return;
+    }
+    for ent in entries.iter_mut() {
+        let name_low = ent.name.to_lowercase();
+        if let Some(&ms) = delays.get(&name_low) {
+            ent.delay_ms = Some(ms);
+            continue;
+        }
+        // Extract exe basename from command string (e.g. `"C:\...\Discord.exe" --arg`)
+        let cmd_clean = ent.command.trim().trim_start_matches('"');
+        let exe_part = cmd_clean
+            .split('"')
+            .next()
+            .unwrap_or(cmd_clean)
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        let exe_base = std::path::Path::new(exe_part)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if !exe_base.is_empty() {
+            if let Some(&ms) = delays.get(&exe_base) {
+                ent.delay_ms = Some(ms);
+                continue;
+            }
+            let stem = exe_base.strip_suffix(".exe").unwrap_or(&exe_base);
+            if let Some(&ms) = delays.get(stem) {
+                ent.delay_ms = Some(ms);
+            }
+        }
+    }
+}
+
+pub fn collect_boot_diagnostics() -> BootDiagnosticsInfo {
+    let mut info = BootDiagnosticsInfo {
+        boot_unix_secs: System::boot_time(),
+        ..Default::default()
+    };
+
+    #[cfg(windows)]
+    {
+        info.bios_post_ms = win_startup::read_bios_post_ms();
+        let ps = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$b100 = Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Diagnostics-Performance/Operational'; Id=100} -MaxEvents 1
+if ($b100) {
+  $x = [xml]$b100.ToXml()
+  $m = @{}
+  foreach ($d in $x.Event.EventData.Data) { $m[$d.Name] = $d.'#text' }
+  Write-Output "BOOT100|$($m['BootTime'])|$($m['MainPathBootTime'])|$($m['BootPostBootTime'])"
+}
+$b101 = Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Diagnostics-Performance/Operational'; Id=101} -MaxEvents 40
+foreach ($ev in $b101) {
+  $x = [xml]$ev.ToXml()
+  $m = @{}
+  foreach ($d in $x.Event.EventData.Data) { $m[$d.Name] = $d.'#text' }
+  $n = ($m['Name'] -replace '[\r\n|]',' ').Trim()
+  $fn = ($m['FriendlyName'] -replace '[\r\n|]',' ').Trim()
+  $tt = $m['TotalTime']
+  if ($tt -and ($n -or $fn)) { Write-Output "BOOT101|$n|$fn|$tt" }
+}
+"#;
+        if let Ok(out) = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let parts: Vec<&str> = line.split('|').collect();
+                match parts.first().copied() {
+                    Some("BOOT100") if parts.len() >= 4 => {
+                        info.total_boot_ms = parts[1].trim().parse::<u64>().ok();
+                        info.main_path_ms = parts[2].trim().parse::<u64>().ok();
+                        info.post_boot_ms = parts[3].trim().parse::<u64>().ok();
+                    }
+                    Some("BOOT101") if parts.len() >= 4 => {
+                        if let Ok(ms) = parts[3].trim().parse::<u64>() {
+                            let n = parts[1].trim().to_lowercase();
+                            let fn_low = parts[2].trim().to_lowercase();
+                            if !n.is_empty() {
+                                info.app_delays_ms.entry(n.clone()).or_insert(ms);
+                                if let Some(stem) = n.strip_suffix(".exe") {
+                                    info.app_delays_ms.entry(stem.to_string()).or_insert(ms);
+                                }
+                            }
+                            if !fn_low.is_empty() {
+                                info.app_delays_ms.entry(fn_low).or_insert(ms);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    info
+}
+
+pub fn is_process_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        const TOKEN_QUERY: u32 = 0x0008;
+        const TOKEN_ELEVATION_CLASS: u32 = 20;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn CloseHandle(h: *mut c_void) -> i32;
+        }
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn OpenProcessToken(proc_h: *mut c_void, access: u32, tok: *mut *mut c_void) -> i32;
+            fn GetTokenInformation(
+                tok: *mut c_void,
+                class: u32,
+                info: *mut c_void,
+                len: u32,
+                ret_len: *mut u32,
+            ) -> i32;
+        }
+        unsafe {
+            let mut tok: *mut c_void = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 || tok.is_null() {
+                return false;
+            }
+            let mut elev: u32 = 0;
+            let mut ret: u32 = 0;
+            let ok = GetTokenInformation(
+                tok,
+                TOKEN_ELEVATION_CLASS,
+                (&mut elev as *mut u32).cast::<c_void>(),
+                4,
+                &mut ret,
+            );
+            CloseHandle(tok);
+            ok != 0 && elev != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        true
     }
 }
 
@@ -2089,6 +2278,7 @@ pub struct GpuMetrics {
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct SystemHistoryPoint {
+    pub seq: u64,
     pub cpu_pct: f32,
     pub ram_pct: f32,
     pub disk_read_kbs: f64,
@@ -2121,12 +2311,23 @@ pub struct SocketBrief {
     pub proc_name: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BootDiagnosticsInfo {
+    pub bios_post_ms: Option<u64>,
+    pub total_boot_ms: Option<u64>,
+    pub main_path_ms: Option<u64>,
+    pub post_boot_ms: Option<u64>,
+    pub boot_unix_secs: u64,
+    pub app_delays_ms: HashMap<String, u64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StartupEntry {
     pub name: String,
     pub source: String,
     pub command: String,
     pub enabled: bool,
+    pub delay_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2172,7 +2373,7 @@ pub struct MonitorSnapshot {
 pub struct MonitorShared {
     pub snapshot: Option<Arc<MonitorSnapshot>>,
     pub history: Arc<VecDeque<SystemHistoryPoint>>,
-    pub spike_frames: VecDeque<SpikeFrame>,
+    pub spike_frames: Arc<VecDeque<SpikeFrame>>,
     pub lifecycle_events: VecDeque<ProcessLifecycleEvent>,
     pub focus_events: VecDeque<FocusEvent>,
     pub clipboard_events: VecDeque<ClipboardEvent>,
@@ -2181,6 +2382,7 @@ pub struct MonitorShared {
     pub suspended_pids: HashMap<u32, bool>,
     pub alerts: VecDeque<AlertEvent>,
     pub startup_entries: Vec<StartupEntry>,
+    pub boot_diag: BootDiagnosticsInfo,
     pub refresh_interval: Option<Duration>,
     pub force_refresh: bool,
     pub cpu_alert_pct: f32,
@@ -2213,7 +2415,7 @@ pub fn spawn_monitor_worker(
     let shared = Arc::new(Mutex::new(MonitorShared {
         snapshot: None,
         history: Arc::new(VecDeque::with_capacity(MAX_HISTORY + 1)),
-        spike_frames: VecDeque::with_capacity(MAX_HISTORY + 1),
+        spike_frames: Arc::new(VecDeque::with_capacity(MAX_HISTORY + 1)),
         lifecycle_events: VecDeque::with_capacity(180),
         focus_events: VecDeque::with_capacity(150),
         clipboard_events: VecDeque::with_capacity(100),
@@ -2222,6 +2424,7 @@ pub fn spawn_monitor_worker(
         suspended_pids: HashMap::new(),
         alerts: VecDeque::new(),
         startup_entries: Vec::new(),
+        boot_diag: BootDiagnosticsInfo::default(),
         refresh_interval: initial_interval,
         force_refresh: true,
         cpu_alert_pct,
@@ -2230,6 +2433,20 @@ pub fn spawn_monitor_worker(
         ui_sockets_active: false,
         ui_minimized: false,
     }));
+
+    // One-shot async boot diagnostics & startup latency collector (zero UI blocking)
+    {
+        let boot_shared = shared.clone();
+        let boot_ctx = repaint_ctx.clone();
+        thread::spawn(move || {
+            let diag = collect_boot_diagnostics();
+            if let Ok(mut st) = boot_shared.lock() {
+                apply_boot_delays_to_startup(&mut st.startup_entries, &diag.app_delays_ms);
+                st.boot_diag = diag;
+            }
+            boot_ctx.request_repaint();
+        });
+    }
 
     // Lightweight 300ms diagnostics watcher (Spawn/Exit brief flashes, Focus History, Clipboard Watch)
     {
@@ -2387,13 +2604,15 @@ pub fn spawn_monitor_worker(
             .unwrap_or_else(|| "Windows".into());
         let detected_model = detect_machine_profile().model_label.clone();
 
-        let startup = collect_startup_entries();
+        let mut startup = collect_startup_entries();
         if let Ok(mut st) = worker_shared.lock() {
+            apply_boot_delays_to_startup(&mut startup, &st.boot_diag.app_delays_ms);
             st.startup_entries = startup;
         }
 
         thread::sleep(Duration::from_millis(200));
 
+        let mut frame_seq: u64 = 0;
         let mut last_tick = Instant::now();
         let mut last_gpu_poll = Instant::now() - Duration::from_secs(10);
         let mut last_sock_poll = Instant::now() - Duration::from_secs(10);
@@ -2670,7 +2889,9 @@ pub fn spawn_monitor_worker(
                 0.0
             };
 
+            frame_seq = frame_seq.wrapping_add(1);
             let hist_pt = SystemHistoryPoint {
+                seq: frame_seq,
                 cpu_pct: cpu_total_pct,
                 ram_pct,
                 disk_read_kbs: total_disk_read_kbs,
@@ -2717,6 +2938,7 @@ pub fn spawn_monitor_worker(
                 pid: p.pid,
                 name: p.name.clone(),
                 cpu_pct: p.cpu_pct,
+                gpu_pct: p.gpu_pct,
                 memory_mb: p.memory_mb,
                 disk_kbs: p.disk_read_kbs + p.disk_write_kbs,
                 exe_path: p.exe_path.clone(),
@@ -2737,6 +2959,22 @@ pub fn spawn_monitor_worker(
                     .partial_cmp(&a.cpu_pct)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
+            let top_gpu = take_top_n(
+                snap.processes
+                    .iter()
+                    .filter(|pr| pr.gpu_pct > 0.05 || pr.gpu_mem_mb >= 1.0)
+                    .collect(),
+                |a, b| {
+                    b.gpu_pct
+                        .partial_cmp(&a.gpu_pct)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| {
+                            b.gpu_mem_mb
+                                .partial_cmp(&a.gpu_mem_mb)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                },
+            );
             let top_mem = take_top_n(snap.processes.iter().collect(), |a, b| {
                 b.memory_mb
                     .partial_cmp(&a.memory_mb)
@@ -2748,11 +2986,14 @@ pub fn spawn_monitor_worker(
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
             let spike_frame = SpikeFrame {
+                seq: frame_seq,
                 timestamp: snap.updated_at,
                 total_cpu: cpu_total_pct,
+                total_gpu: cached_gpu.util_pct,
                 total_ram_pct: ram_pct,
                 total_disk_kbs: total_disk_read_kbs + total_disk_write_kbs,
                 top_cpu,
+                top_gpu,
                 top_mem,
                 top_disk,
             };
@@ -2819,9 +3060,12 @@ pub fn spawn_monitor_worker(
                     }
                 }
 
-                st.spike_frames.push_back(spike_frame);
-                while st.spike_frames.len() > MAX_HISTORY {
-                    st.spike_frames.pop_front();
+                {
+                    let sf = Arc::make_mut(&mut st.spike_frames);
+                    sf.push_back(spike_frame);
+                    while sf.len() > MAX_HISTORY {
+                        sf.pop_front();
+                    }
                 }
 
                 {
@@ -3098,6 +3342,7 @@ fn collect_startup_entries() -> Vec<StartupEntry> {
                 source: label.to_string(),
                 command: cmd,
                 enabled,
+                delay_ms: None,
             });
         }
     }
@@ -3119,6 +3364,7 @@ fn collect_startup_entries() -> Vec<StartupEntry> {
                         source: "STARTUP DIR".into(),
                         command: ent.path().display().to_string(),
                         enabled,
+                        delay_ms: None,
                     });
                 }
             }
@@ -3204,6 +3450,7 @@ fn collect_startup_entries() -> Vec<StartupEntry> {
                         source: label.to_string(),
                         command: path.display().to_string(),
                         enabled: true,
+                        delay_ms: None,
                     });
                 }
             }

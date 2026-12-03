@@ -4,10 +4,22 @@ use crate::theme::{with_alpha, Palette};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Rounding, Sense, Shape, Stroke, Vec2};
 use std::collections::VecDeque;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PerfTimelineChannel {
+    Cpu,
+    Gpu,
+    Memory,
+    Disk,
+}
+
 #[derive(Debug, Default)]
 pub struct PerfInteraction {
     pub hover_telemetry: Option<String>,
     pub clicked_pid: Option<u32>,
+    pub hovered_seq: Option<u64>,
+    pub clicked_seq: Option<u64>,
+    pub channel: Option<PerfTimelineChannel>,
+    pub hover_in_timeline: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -17,6 +29,7 @@ pub fn draw_perf_plate(
     history: &VecDeque<SystemHistoryPoint>,
     core_history: &[VecDeque<f32>],
     mode: PerfVizMode,
+    pinned_seq: Option<u64>,
     yen_per_kwh: f32,
     ja: bool,
     size: Vec2,
@@ -33,17 +46,24 @@ pub fn draw_perf_plate(
     };
 
     let res = match mode {
-        PerfVizMode::Overview => draw_mode_overview(&painter, content, snap, history, ja, hover_pos, p),
+        PerfVizMode::Overview => {
+            draw_mode_overview(&painter, content, snap, history, pinned_seq, ja, hover_pos, clicked_pos, p)
+        }
         PerfVizMode::Cores => draw_mode_cores(&painter, content, snap, core_history, ja, hover_pos, p),
         PerfVizMode::Memory => draw_mode_memory(&painter, content, snap, ja, hover_pos, clicked_pos, p),
-        PerfVizMode::Gpu => draw_mode_gpu(&painter, content, snap, history, ja, hover_pos, clicked_pos, p),
-        PerfVizMode::Io => draw_mode_io(&painter, content, snap, history, ja, hover_pos, clicked_pos, p),
+        PerfVizMode::Gpu => {
+            draw_mode_gpu(&painter, content, snap, history, pinned_seq, ja, hover_pos, clicked_pos, p)
+        }
+        PerfVizMode::Io => {
+            draw_mode_io(&painter, content, snap, history, pinned_seq, ja, hover_pos, clicked_pos, p)
+        }
         PerfVizMode::ThermalsPower => {
             draw_mode_thermals_power(&painter, content, snap, history, yen_per_kwh, ja, hover_pos, p)
         }
     };
 
     if res.clicked_pid.is_some()
+        || res.hover_in_timeline
         || (matches!(mode, PerfVizMode::Memory) && res.hover_telemetry.is_some())
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -104,13 +124,16 @@ fn draw_adaptive_plate_frame(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_mode_overview(
     painter: &egui::Painter,
     area: Rect,
     snap: &MonitorSnapshot,
     history: &VecDeque<SystemHistoryPoint>,
+    pinned_seq: Option<u64>,
     ja: bool,
     hover_pos: Option<Pos2>,
+    clicked_pos: Option<Pos2>,
     p: &Palette,
 ) -> PerfInteraction {
     let gap = 9.0_f32;
@@ -190,12 +213,29 @@ fn draw_mode_overview(
     let plot_w = (plot_r - plot_l).max(60.0);
 
     let mut hover_idx: Option<usize> = None;
+    let mut hover_channel: Option<PerfTimelineChannel> = None;
     if let Some(hp) = hover_pos {
         if area.contains(hp) && hp.x >= plot_l && n >= 2 {
             let t = ((hp.x - plot_l) / plot_w).clamp(0.0, 1.0);
             hover_idx = Some((t * (n - 1) as f32).round() as usize);
+            let ci = ((hp.y - area.min.y) / (ch_h + gap)).floor().max(0.0) as usize;
+            hover_channel = Some(match ci {
+                0 => PerfTimelineChannel::Cpu,
+                1 => PerfTimelineChannel::Gpu,
+                2 => PerfTimelineChannel::Memory,
+                _ => PerfTimelineChannel::Disk,
+            });
         }
     }
+    let mut clicked_seq: Option<u64> = None;
+    if let Some(cp) = clicked_pos {
+        if area.contains(cp) && cp.x >= plot_l && n >= 2 {
+            let t = ((cp.x - plot_l) / plot_w).clamp(0.0, 1.0);
+            let idx = (t * (n - 1) as f32).round() as usize;
+            clicked_seq = history.get(idx).map(|h| h.seq);
+        }
+    }
+    let pinned_idx = pinned_seq.and_then(|seq| history.iter().position(|h| h.seq == seq));
 
     for (ci, (title, current_str, y_max_lbl, values, max_val)) in channels.iter().enumerate() {
         let top = area.min.y + ci as f32 * (ch_h + gap);
@@ -279,6 +319,11 @@ fn draw_mode_overview(
             let line_col = if p.is_fluent { p.accent } else { p.ink };
             painter.add(Shape::line(pts.clone(), Stroke::new(1.5_f32, line_col)));
 
+            if let Some(pi) = pinned_idx {
+                if let Some(&pt) = pts.get(pi) {
+                    painter.circle_filled(pt, 3.6, p.accent);
+                }
+            }
             if let Some(hi) = hover_idx {
                 if let Some(&pt) = pts.get(hi) {
                     painter.circle_filled(pt, 3.0, line_col);
@@ -287,9 +332,19 @@ fn draw_mode_overview(
         }
     }
 
+    if let Some(pi) = pinned_idx {
+        let sx = plot_l + (pi as f32 / (n - 1).max(1) as f32) * plot_w;
+        painter.line_segment(
+            [Pos2::new(sx, area.min.y + 18.0), Pos2::new(sx, area.max.y)],
+            Stroke::new(1.5_f32, p.accent),
+        );
+    }
+
     let mut hover_telemetry = None;
+    let mut hovered_seq = None;
     if let Some(hi) = hover_idx {
         if let Some(h) = history.get(hi) {
+            hovered_seq = Some(h.seq);
             let sx = plot_l + (hi as f32 / (n - 1).max(1) as f32) * plot_w;
             painter.line_segment(
                 [Pos2::new(sx, area.min.y + 18.0), Pos2::new(sx, area.max.y)],
@@ -310,6 +365,10 @@ fn draw_mode_overview(
     PerfInteraction {
         hover_telemetry,
         clicked_pid: None,
+        hovered_seq,
+        clicked_seq,
+        channel: hover_channel,
+        hover_in_timeline: hover_idx.is_some(),
     }
 }
 
@@ -446,7 +505,7 @@ fn draw_mode_cores(
 
     PerfInteraction {
         hover_telemetry,
-        clicked_pid: None,
+        ..Default::default()
     }
 }
 
@@ -603,14 +662,17 @@ fn draw_mode_memory(
     PerfInteraction {
         hover_telemetry,
         clicked_pid,
+        ..Default::default()
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_mode_gpu(
     painter: &egui::Painter,
     area: Rect,
     snap: &MonitorSnapshot,
     history: &VecDeque<SystemHistoryPoint>,
+    pinned_seq: Option<u64>,
     ja: bool,
     hover_pos: Option<Pos2>,
     clicked_pos: Option<Pos2>,
@@ -665,6 +727,47 @@ fn draw_mode_gpu(
     let g_vals: Vec<f32> = history.iter().map(|h| h.gpu_pct).collect();
     let v_vals: Vec<f32> = history.iter().map(|h| h.gpu_vram_pct).collect();
     draw_dual_chart(painter, chart_rect, &g_vals, &v_vals, 100.0, p);
+
+    let n = history.len();
+    let mut hovered_seq = None;
+    let mut clicked_seq = None;
+    let mut chart_hover_telemetry = None;
+    if n >= 2 {
+        if let Some(pi) = pinned_seq.and_then(|s| history.iter().position(|h| h.seq == s)) {
+            let sx = chart_rect.min.x + (pi as f32 / (n - 1) as f32) * chart_rect.width();
+            painter.line_segment(
+                [Pos2::new(sx, chart_rect.min.y + 1.0), Pos2::new(sx, chart_rect.max.y - 1.0)],
+                Stroke::new(1.5_f32, p.accent),
+            );
+        }
+        if let Some(hp) = hover_pos {
+            if chart_rect.contains(hp) {
+                let t = ((hp.x - chart_rect.min.x) / chart_rect.width().max(1.0)).clamp(0.0, 1.0);
+                let hi = (t * (n - 1) as f32).round() as usize;
+                if let Some(h) = history.get(hi) {
+                    hovered_seq = Some(h.seq);
+                    let sx = chart_rect.min.x + (hi as f32 / (n - 1) as f32) * chart_rect.width();
+                    painter.line_segment(
+                        [Pos2::new(sx, chart_rect.min.y + 1.0), Pos2::new(sx, chart_rect.max.y - 1.0)],
+                        Stroke::new(1.0_f32, with_alpha(p.rule_strong, 185)),
+                    );
+                    chart_hover_telemetry = Some(format!(
+                        "T-{}  ·  GPU {:.1}%  ·  VRAM {:.1}%",
+                        n.saturating_sub(1 + hi),
+                        h.gpu_pct,
+                        h.gpu_vram_pct
+                    ));
+                }
+            }
+        }
+        if let Some(cp) = clicked_pos {
+            if chart_rect.contains(cp) {
+                let t = ((cp.x - chart_rect.min.x) / chart_rect.width().max(1.0)).clamp(0.0, 1.0);
+                let ci = (t * (n - 1) as f32).round() as usize;
+                clicked_seq = history.get(ci).map(|h| h.seq);
+            }
+        }
+    }
     painter.text(
         Pos2::new(chart_rect.min.x + 6.0, chart_rect.min.y + 9.0),
         Align2::LEFT_CENTER,
@@ -898,7 +1001,9 @@ fn draw_mode_gpu(
         }
     }
 
-    if hover_telemetry.is_none() && hover_pos.map(|hp| area.contains(hp)).unwrap_or(false) {
+    if chart_hover_telemetry.is_some() {
+        hover_telemetry = chart_hover_telemetry;
+    } else if hover_telemetry.is_none() && hover_pos.map(|hp| area.contains(hp)).unwrap_or(false) {
         hover_telemetry = Some(format!(
             "{}  ·  GPU {:.1}%  ·  3D {:.0}% / DEC {:.0}% / ENC {:.0}%",
             gpu.name, gpu.util_pct, gpu.engine_3d_pct, gpu.engine_decode_pct, gpu.engine_encode_pct
@@ -908,14 +1013,24 @@ fn draw_mode_gpu(
     PerfInteraction {
         hover_telemetry,
         clicked_pid,
+        hovered_seq,
+        clicked_seq,
+        channel: if hovered_seq.is_some() || clicked_seq.is_some() {
+            Some(PerfTimelineChannel::Gpu)
+        } else {
+            None
+        },
+        hover_in_timeline: hovered_seq.is_some(),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_mode_io(
     painter: &egui::Painter,
     area: Rect,
     snap: &MonitorSnapshot,
     history: &VecDeque<SystemHistoryPoint>,
+    pinned_seq: Option<u64>,
     ja: bool,
     hover_pos: Option<Pos2>,
     clicked_pos: Option<Pos2>,
@@ -983,6 +1098,55 @@ fn draw_mode_io(
         FontId::monospace(8.0),
         p.ink_dim,
     );
+
+    let n = history.len();
+    let mut io_hovered_seq = None;
+    let mut io_clicked_seq = None;
+    let mut io_chart_hover_telem = None;
+    if n >= 2 {
+        if let Some(pi) = pinned_seq.and_then(|s| history.iter().position(|h| h.seq == s)) {
+            let frac = pi as f32 / (n - 1) as f32;
+            for cr in [dchart, nchart] {
+                let sx = cr.min.x + frac * cr.width();
+                painter.line_segment(
+                    [Pos2::new(sx, cr.min.y + 1.0), Pos2::new(sx, cr.max.y - 1.0)],
+                    Stroke::new(1.5_f32, p.accent),
+                );
+            }
+        }
+        for cr in [dchart, nchart] {
+            if let Some(hp) = hover_pos {
+                if cr.contains(hp) {
+                    let t = ((hp.x - cr.min.x) / cr.width().max(1.0)).clamp(0.0, 1.0);
+                    let hi = (t * (n - 1) as f32).round() as usize;
+                    if let Some(h) = history.get(hi) {
+                        io_hovered_seq = Some(h.seq);
+                        let frac = hi as f32 / (n - 1) as f32;
+                        for r2 in [dchart, nchart] {
+                            let sx = r2.min.x + frac * r2.width();
+                            painter.line_segment(
+                                [Pos2::new(sx, r2.min.y + 1.0), Pos2::new(sx, r2.max.y - 1.0)],
+                                Stroke::new(1.0_f32, with_alpha(p.rule_strong, 185)),
+                            );
+                        }
+                        io_chart_hover_telem = Some(format!(
+                            "T-{}  ·  DISK {}  ·  NET {}",
+                            n.saturating_sub(1 + hi),
+                            format_rate_kbs(h.disk_total_kbs()),
+                            format_rate_kbs(h.net_total_kbs())
+                        ));
+                    }
+                }
+            }
+            if let Some(cp) = clicked_pos {
+                if cr.contains(cp) {
+                    let t = ((cp.x - cr.min.x) / cr.width().max(1.0)).clamp(0.0, 1.0);
+                    let ci = (t * (n - 1) as f32).round() as usize;
+                    io_clicked_seq = history.get(ci).map(|h| h.seq);
+                }
+            }
+        }
+    }
 
     // Lower section: Left = Volumes, Right = Top Disk I/O processes
     let lower_top = area.min.y + io_h + 16.0;
@@ -1127,7 +1291,9 @@ fn draw_mode_io(
         }
     }
 
-    if hover_telemetry.is_none() && hover_pos.map(|hp| area.contains(hp)).unwrap_or(false) {
+    if io_chart_hover_telem.is_some() {
+        hover_telemetry = io_chart_hover_telem;
+    } else if hover_telemetry.is_none() && hover_pos.map(|hp| area.contains(hp)).unwrap_or(false) {
         hover_telemetry = Some(format!(
             "DISK R:{} W:{}  ·  NET ↓{} ↑{}",
             format_rate_kbs(snap.disk_read_kbs),
@@ -1140,6 +1306,14 @@ fn draw_mode_io(
     PerfInteraction {
         hover_telemetry,
         clicked_pid,
+        hovered_seq: io_hovered_seq,
+        clicked_seq: io_clicked_seq,
+        channel: if io_hovered_seq.is_some() || io_clicked_seq.is_some() {
+            Some(PerfTimelineChannel::Disk)
+        } else {
+            None
+        },
+        hover_in_timeline: io_hovered_seq.is_some(),
     }
 }
 
@@ -1428,7 +1602,7 @@ fn draw_mode_thermals_power(
 
     PerfInteraction {
         hover_telemetry,
-        clicked_pid: None,
+        ..Default::default()
     }
 }
 

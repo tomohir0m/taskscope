@@ -125,9 +125,24 @@ pub struct PhysicalDriveInfo {
     pub model: String,
     pub media_type: DriveMediaType,
     pub bus_type: String,
+    pub firmware: String,
     pub size_gb: f64,
     pub temp_c: Option<f32>,
     pub health: String,
+    pub wear_pct: Option<u8>,
+    pub power_on_hours: Option<u64>,
+    pub read_errors: Option<u64>,
+    pub write_errors: Option<u64>,
+    pub tbw_tb: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BatteryHealthInfo {
+    pub present: bool,
+    pub design_capacity_mwh: Option<u64>,
+    pub full_charge_capacity_mwh: Option<u64>,
+    pub health_pct: Option<f32>,
+    pub cycle_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -199,6 +214,7 @@ pub struct DeviceInventorySnapshot {
     pub last_updated: Option<DateTime<Local>>,
     pub devices: Vec<DeviceEntry>,
     pub physical_drives: Vec<PhysicalDriveInfo>,
+    pub battery_health: BatteryHealthInfo,
     pub monitors: Vec<MonitorDisplayInfo>,
     pub net_adapters: Vec<NetworkAdapterDetail>,
     pub wake_report: WakeSourceReport,
@@ -618,6 +634,7 @@ fn extract_vid_pid(instance_id: &str) -> Option<String> {
 struct PlatformScanResult {
     devices: Vec<DeviceEntry>,
     drives: Vec<PhysicalDriveInfo>,
+    battery_health: BatteryHealthInfo,
     monitors: Vec<MonitorDisplayInfo>,
     net_adapters: Vec<NetworkAdapterDetail>,
     wake_report: WakeSourceReport,
@@ -889,16 +906,31 @@ fn scan_all_devices_platform() -> PlatformScanResult {
 $OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'SilentlyContinue'
 
-# 1. Physical Drives (NVMe / SSD / HDD + Temperature)
+# 1. Physical Drives (NVMe / SSD / HDD + Temperature + SMART Wear / PowerOnHours / Errors)
 foreach ($d in (Get-PhysicalDisk)) {
   $rc = Get-StorageReliabilityCounter -PhysicalDisk $d
   $temp = if ($rc -and $rc.Temperature -gt 5 -and $rc.Temperature -lt 120) { $rc.Temperature } else { '' }
+  $wear = if ($rc -and $null -ne $rc.Wear -and $rc.Wear -ge 0 -and $rc.Wear -le 100) { $rc.Wear } else { '' }
+  $hrs  = if ($rc -and $null -ne $rc.PowerOnHours -and $rc.PowerOnHours -gt 0) { $rc.PowerOnHours } else { '' }
+  $rerr = if ($rc -and $null -ne $rc.ReadErrorsTotal) { $rc.ReadErrorsTotal } else { '' }
+  $werr = if ($rc -and $null -ne $rc.WriteErrorsTotal) { $rc.WriteErrorsTotal } else { '' }
   $gb = [math]::Round($d.Size / 1GB, 1)
   $fn = ($d.FriendlyName -replace '[\r\n|]',' ').Trim()
+  $fw = ($d.FirmwareVersion -replace '[\r\n|]',' ').Trim()
   $mt = "$($d.MediaType)"
   $bt = "$($d.BusType)"
   $hs = "$($d.HealthStatus)"
-  Write-Output "DRIVE|$fn|$mt|$bt|$gb|$temp|$hs"
+  Write-Output "DRIVE|$fn|$mt|$bt|$gb|$temp|$hs|$fw|$wear|$hrs|$rerr|$werr"
+}
+
+# 1b. Laptop Battery Health (Design vs Full Charge Capacity + Cycle Count)
+$bStat = Get-CimInstance -Namespace root\WMI -ClassName BatteryStaticData | Select-Object -First 1
+if ($bStat -and $bStat.DesignedCapacity -gt 0) {
+  $bFull = Get-CimInstance -Namespace root\WMI -ClassName BatteryFullChargedCapacity | Select-Object -First 1
+  $bCyc  = Get-CimInstance -Namespace root\WMI -ClassName BatteryCycleCount | Select-Object -First 1
+  $fc = if ($bFull -and $bFull.FullChargedCapacity -gt 0) { $bFull.FullChargedCapacity } else { '' }
+  $cc = if ($bCyc -and $bCyc.CycleCount -gt 0) { $bCyc.CycleCount } else { '' }
+  Write-Output "BATHEALTH|$($bStat.DesignedCapacity)|$fc|$cc"
 }
 
 # 2. Wi-Fi SSID / Signal via netsh
@@ -977,6 +1009,7 @@ foreach ($wa in (powercfg /devicequery wake_armed 2>$null)) {
 
     let mut devices = Vec::new();
     let mut drives = Vec::new();
+    let mut battery_health = BatteryHealthInfo::default();
     let mut net_adapters = Vec::new();
     let mut problem_devices = Vec::new();
     let mut last_wake_lines: Vec<String> = Vec::new();
@@ -1049,14 +1082,41 @@ foreach ($wa in (powercfg /devicequery wake_armed 2>$null)) {
                     let size_gb = parts[4].trim().parse::<f64>().unwrap_or(0.0);
                     let temp_c = parts[5].trim().parse::<f32>().ok();
                     let health = parts[6].trim().to_string();
+                    let firmware = parts.get(7).map(|s| s.trim().to_string()).unwrap_or_default();
+                    let wear_pct = parts.get(8).and_then(|s| s.trim().parse::<u8>().ok());
+                    let power_on_hours = parts.get(9).and_then(|s| s.trim().parse::<u64>().ok());
+                    let read_errors = parts.get(10).and_then(|s| s.trim().parse::<u64>().ok());
+                    let write_errors = parts.get(11).and_then(|s| s.trim().parse::<u64>().ok());
                     drives.push(PhysicalDriveInfo {
                         model,
                         media_type,
                         bus_type: bt_str,
+                        firmware,
                         size_gb,
                         temp_c,
                         health,
+                        wear_pct,
+                        power_on_hours,
+                        read_errors,
+                        write_errors,
+                        tbw_tb: None,
                     });
+                }
+                "BATHEALTH" if parts.len() >= 4 => {
+                    let design = parts[1].trim().parse::<u64>().ok().filter(|&v| v > 0);
+                    let full = parts[2].trim().parse::<u64>().ok().filter(|&v| v > 0);
+                    let cyc = parts[3].trim().parse::<u32>().ok();
+                    let hpct = match (design, full) {
+                        (Some(d), Some(f)) if d > 0 => Some(((f as f64 / d as f64) * 100.0).clamp(0.0, 100.0) as f32),
+                        _ => None,
+                    };
+                    battery_health = BatteryHealthInfo {
+                        present: true,
+                        design_capacity_mwh: design,
+                        full_charge_capacity_mwh: full,
+                        health_pct: hpct,
+                        cycle_count: cyc,
+                    };
                 }
                 "NET" if parts.len() >= 13 => {
                     let name = parts[1].trim().to_string();
@@ -1338,6 +1398,7 @@ foreach ($wa in (powercfg /devicequery wake_armed 2>$null)) {
     PlatformScanResult {
         devices,
         drives,
+        battery_health,
         monitors,
         net_adapters,
         wake_report: WakeSourceReport {
@@ -1354,6 +1415,7 @@ foreach ($wa in (powercfg /devicequery wake_armed 2>$null)) {
 fn scan_all_devices_platform() -> PlatformScanResult {
     let mut devices = Vec::new();
     let mut drives = Vec::new();
+    let mut battery_health = BatteryHealthInfo::default();
     let mut monitors = Vec::new();
     let mut net_adapters = Vec::new();
     let mut wake_report = WakeSourceReport::default();
@@ -1443,20 +1505,69 @@ fn scan_all_devices_platform() -> PlatformScanResult {
             }
         }
 
-        // 3. NVMe / Apple SSD
+        // 3. NVMe / Apple SSD + SMART Health
         if let Ok(out) = Command::new("system_profiler").arg("SPNVMeDataType").output() {
             let text = String::from_utf8_lossy(&out.stdout);
+            let mut smart_status = "Healthy".to_string();
             for line in text.lines() {
-                if let Some(m) = line.trim().strip_prefix("Model:") {
+                let t = line.trim();
+                if let Some(st) = t.strip_prefix("S.M.A.R.T. status:") {
+                    smart_status = st.trim().to_string();
+                } else if let Some(m) = t.strip_prefix("Model:") {
                     drives.push(PhysicalDriveInfo {
                         model: m.trim().to_string(),
                         media_type: DriveMediaType::Nvme,
                         bus_type: "Apple NVMe".into(),
+                        firmware: String::new(),
                         size_gb: 0.0,
                         temp_c: None,
-                        health: "Healthy".into(),
+                        health: smart_status.clone(),
+                        wear_pct: None,
+                        power_on_hours: None,
+                        read_errors: None,
+                        write_errors: None,
+                        tbw_tb: None,
                     });
                 }
+            }
+        }
+
+        // 3b. macOS AppleSmartBattery health (DesignCapacity / MaxCapacity / CycleCount)
+        if let Ok(out) = Command::new("ioreg")
+            .args(["-rn", "AppleSmartBattery"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut design: Option<u64> = None;
+            let mut max_cap: Option<u64> = None;
+            let mut cycles: Option<u32> = None;
+            for line in text.lines() {
+                let t = line.trim();
+                if let Some((_, rhs)) = t.split_once('=') {
+                    let val_str = rhs.trim();
+                    if t.starts_with("\"DesignCapacity\"") {
+                        design = val_str.parse::<u64>().ok();
+                    } else if t.starts_with("\"AppleRawMaxCapacity\"")
+                        || (t.starts_with("\"MaxCapacity\"") && max_cap.is_none())
+                    {
+                        max_cap = val_str.parse::<u64>().ok();
+                    } else if t.starts_with("\"CycleCount\"") {
+                        cycles = val_str.parse::<u32>().ok();
+                    }
+                }
+            }
+            if design.is_some() || cycles.is_some() {
+                let hpct = match (design, max_cap) {
+                    (Some(d), Some(f)) if d > 0 => Some(((f as f64 / d as f64) * 100.0).clamp(0.0, 100.0) as f32),
+                    _ => None,
+                };
+                battery_health = BatteryHealthInfo {
+                    present: true,
+                    design_capacity_mwh: design,
+                    full_charge_capacity_mwh: max_cap,
+                    health_pct: hpct,
+                    cycle_count: cycles,
+                };
             }
         }
 
@@ -1544,6 +1655,7 @@ fn scan_all_devices_platform() -> PlatformScanResult {
     PlatformScanResult {
         devices,
         drives,
+        battery_health,
         monitors,
         net_adapters,
         wake_report,
@@ -1604,6 +1716,7 @@ pub fn trigger_device_scan(shared: Arc<Mutex<DeviceInventoryShared>>, repaint_ct
             }
             data.devices = res.devices;
             data.physical_drives = res.drives;
+            data.battery_health = res.battery_health;
             data.monitors = res.monitors;
             data.net_adapters = res.net_adapters;
             data.wake_report = res.wake_report;

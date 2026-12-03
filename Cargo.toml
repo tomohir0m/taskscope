@@ -1,6 +1,6 @@
 [package]
 name = "taskscope"
-version = "0.9.4"
+version = "0.9.5"
 edition = "2021"
 description = "Lightweight high-functionality Rust Task Manager for Windows & macOS (Intel / Apple Silicon)"
 

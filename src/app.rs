@@ -7,15 +7,16 @@ use crate::freeze::{
     format_freeze_report, scan_driver_event_logs, spawn_freeze_watcher, FreezeEvent, FreezeShared,
 };
 use crate::monitor::{
-    find_file_lockers, format_duration, format_rate_kbs, get_window_control_state,
-    inspect_window_under_cursor, is_left_mouse_down, is_picker_cancel_down, is_window_alive,
-    kill_process_tree, kill_single_process, mask_path, open_file_location, query_process_extra,
-    query_wake_locks, refresh_startup_entries, relaunch_as_admin, reset_window_control,
-    resume_process, run_new_task, set_process_affinity, set_process_priority, set_startup_enabled,
-    set_window_borderless, set_window_click_through, set_window_opacity, set_window_topmost,
-    spawn_monitor_worker, suspend_process, trim_process_working_set, FileLockerInfo, LifecycleKind,
-    MonitorShared, MonitorSnapshot, PickedWindowInfo, ProcessEntry, ProcessExtraDetails,
-    ProcessPriority, SystemHistoryPoint, WakeLockReport,
+    apply_boot_delays_to_startup, find_file_lockers, format_duration, format_rate_kbs,
+    get_window_control_state, inspect_window_under_cursor, is_left_mouse_down,
+    is_picker_cancel_down, is_process_elevated, is_window_alive, kill_process_tree,
+    kill_single_process, mask_path, open_file_location, query_process_extra, query_wake_locks,
+    refresh_startup_entries, relaunch_as_admin, reset_window_control, resume_process, run_new_task,
+    set_process_affinity, set_process_priority, set_startup_enabled, set_window_borderless,
+    set_window_click_through, set_window_opacity, set_window_topmost, spawn_monitor_worker,
+    suspend_process, trim_process_working_set, FileLockerInfo, LifecycleKind, MonitorShared,
+    MonitorSnapshot, PickedWindowInfo, ProcessEntry, ProcessExtraDetails, ProcessPriority,
+    SpikeFrame, SystemHistoryPoint, WakeLockReport,
 };
 use crate::store::{ChassisFormFactor, Language, PerfVizMode, PersistedStore, RefreshRate};
 use crate::theme::{
@@ -27,7 +28,9 @@ use crate::updater::{
     check_for_updates, download_and_install, open_releases_page, open_url, UpdateStatus,
     UpdaterShared, CURRENT_VERSION,
 };
-use crate::visuals::{draw_mini_sparkline, draw_perf_plate, generate_perf_svg};
+use crate::visuals::{
+    draw_mini_sparkline, draw_perf_plate, generate_perf_svg, PerfTimelineChannel,
+};
 use egui::{
     Align, Align2, Color32, FontId, Key, Layout, Pos2, Rect, RichText, Rounding, ScrollArea, Sense,
     Stroke, TextEdit, Vec2, ViewportCommand, WindowLevel,
@@ -120,6 +123,7 @@ enum DiagSubTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpikeMetric {
     Cpu,
+    Gpu,
     Memory,
     Disk,
 }
@@ -245,7 +249,13 @@ pub struct TaskscopeApp {
     selected_freeze_id: Option<u64>,
     selected_chassis_part: Option<ChassisPart>,
     spike_metric: SpikeMetric,
-    selected_spike_idx: Option<usize>,
+    selected_spike_seq: Option<u64>,
+    spike_manual_pause: bool,
+    spike_frozen_frames: Option<Arc<VecDeque<SpikeFrame>>>,
+    perf_pinned_seq: Option<u64>,
+    perf_hovered_seq: Option<u64>,
+    perf_lookup_channel: PerfTimelineChannel,
+    perf_frozen_buf: Option<(Arc<VecDeque<SystemHistoryPoint>>, Arc<VecDeque<SpikeFrame>>)>,
     lifecycle_filter: LifecycleFilter,
     diag_query: String,
     wake_report: Option<WakeLockReport>,
@@ -333,7 +343,13 @@ impl TaskscopeApp {
             selected_freeze_id: None,
             selected_chassis_part: None,
             spike_metric: SpikeMetric::Cpu,
-            selected_spike_idx: None,
+            selected_spike_seq: None,
+            spike_manual_pause: false,
+            spike_frozen_frames: None,
+            perf_pinned_seq: None,
+            perf_hovered_seq: None,
+            perf_lookup_channel: PerfTimelineChannel::Cpu,
+            perf_frozen_buf: None,
             lifecycle_filter: LifecycleFilter::All,
             diag_query: String::new(),
             wake_report: None,
@@ -1256,7 +1272,7 @@ impl eframe::App for TaskscopeApp {
             fz.ui_watching = freeze_watching;
         }
 
-        let (snap_opt, history, core_history, alerts_count) = {
+        let (snap_opt, history, core_history, spike_frames, alerts_count) = {
             let mut st = self.shared.lock().unwrap();
             st.ui_diag_active = diag_active;
             st.ui_sockets_active = sockets_active;
@@ -1265,6 +1281,7 @@ impl eframe::App for TaskscopeApp {
                 st.snapshot.as_ref().map(Arc::clone),
                 Arc::clone(&st.history),
                 Arc::clone(&st.core_history),
+                Arc::clone(&st.spike_frames),
                 st.alerts.len(),
             )
         };
@@ -1381,7 +1398,14 @@ impl eframe::App for TaskscopeApp {
                                 .max_rect(left_rect.shrink2(Vec2::new(20.0, 16.0)))
                                 .layout(Layout::top_down(Align::LEFT)),
                         );
-                        self.render_performance_stage(&mut left_ui, snap, &history, &core_history, &p);
+                        self.render_performance_stage(
+                            &mut left_ui,
+                            snap,
+                            &history,
+                            &core_history,
+                            &spike_frames,
+                            &p,
+                        );
 
                         let mut right_ui = ui.new_child(
                             egui::UiBuilder::new()
@@ -1391,7 +1415,7 @@ impl eframe::App for TaskscopeApp {
                         ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show(&mut right_ui, |ui| {
-                                self.render_performance_inspector(ui, snap, &p);
+                                self.render_performance_inspector(ui, snap, &spike_frames, &p);
                             });
                     }
                     ActiveTab::Hardware => {
@@ -1451,7 +1475,7 @@ impl eframe::App for TaskscopeApp {
                                 .max_rect(full_rect.shrink2(Vec2::new(22.0, 16.0)))
                                 .layout(Layout::top_down(Align::LEFT)),
                         );
-                        self.render_startup_view(&mut full_ui, ctx, &p);
+                        self.render_startup_view(&mut full_ui, ctx, snap, &p);
                     }
                     ActiveTab::Diagnostics => {
                         let mut full_ui = ui.new_child(
@@ -2917,16 +2941,25 @@ impl TaskscopeApp {
     // -----------------------------------------------------------------------
     // TAB 2: PERFORMANCE
     // -----------------------------------------------------------------------
+    #[allow(clippy::too_many_arguments)]
     fn render_performance_stage(
         &mut self,
         ui: &mut egui::Ui,
         snap: &MonitorSnapshot,
-        history: &std::collections::VecDeque<crate::monitor::SystemHistoryPoint>,
+        history: &Arc<VecDeque<SystemHistoryPoint>>,
         core_history: &[std::collections::VecDeque<f32>],
+        spike_frames: &Arc<VecDeque<SpikeFrame>>,
         p: &Palette,
     ) {
         let ja = self.ja();
         let mode = self.store.settings.perf_mode;
+
+        // Use hover-frozen timeline buffer while inspecting a chart so bars never slide away under the cursor
+        let (view_history, _view_spikes) = if let Some((fh, fs)) = &self.perf_frozen_buf {
+            (Arc::clone(fh), Arc::clone(fs))
+        } else {
+            (Arc::clone(history), Arc::clone(spike_frames))
+        };
 
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -2944,6 +2977,12 @@ impl TaskscopeApp {
                 }
                 if action_btn(ui, "JSON", false, p) {
                     self.export_json_snapshot();
+                }
+                if self.perf_pinned_seq.is_some() {
+                    if action_btn(ui, if ja { "固定解除" } else { "UNPIN" }, true, p) {
+                        self.perf_pinned_seq = None;
+                        self.perf_frozen_buf = None;
+                    }
                 }
                 if mode == PerfVizMode::ThermalsPower {
                     ui.add_space(6.0);
@@ -2969,15 +3008,48 @@ impl TaskscopeApp {
         let inter = draw_perf_plate(
             ui,
             snap,
-            history,
+            &view_history,
             core_history,
             mode,
+            self.perf_pinned_seq,
             self.store.settings.electricity_yen_per_kwh,
             ja,
             Vec2::new(ui.available_width(), plate_h),
             p,
         );
         self.hover_telemetry = inter.hover_telemetry;
+
+        // Freeze timeline viewport smoothly while cursor hovers inside a timeline chart
+        if inter.hover_in_timeline {
+            if self.perf_frozen_buf.is_none() {
+                self.perf_frozen_buf = Some((Arc::clone(history), Arc::clone(spike_frames)));
+            }
+            self.perf_hovered_seq = inter.hovered_seq;
+            if let Some(ch) = inter.channel {
+                self.perf_lookup_channel = ch;
+            }
+        } else {
+            self.perf_hovered_seq = None;
+            if self.perf_pinned_seq.is_none() {
+                self.perf_frozen_buf = None;
+            }
+        }
+
+        if let Some(cseq) = inter.clicked_seq {
+            if self.perf_pinned_seq == Some(cseq) {
+                self.perf_pinned_seq = None;
+                self.perf_frozen_buf = None;
+            } else {
+                self.perf_pinned_seq = Some(cseq);
+                if self.perf_frozen_buf.is_none() {
+                    self.perf_frozen_buf = Some((Arc::clone(history), Arc::clone(spike_frames)));
+                }
+                if let Some(ch) = inter.channel {
+                    self.perf_lookup_channel = ch;
+                }
+            }
+        }
+
         if let Some(pid) = inter.clicked_pid {
             self.selected_pid = Some(pid);
             self.tab = ActiveTab::Processes;
@@ -2996,12 +3068,127 @@ impl TaskscopeApp {
         });
     }
 
-    fn render_performance_inspector(&mut self, ui: &mut egui::Ui, snap: &MonitorSnapshot, p: &Palette) {
+    fn render_performance_inspector(
+        &mut self,
+        ui: &mut egui::Ui,
+        snap: &MonitorSnapshot,
+        spike_frames: &Arc<VecDeque<SpikeFrame>>,
+        p: &Palette,
+    ) {
         let ja = self.ja();
         let gpu = &snap.gpu;
         let tp = &snap.thermal_power;
         let rate = self.store.settings.electricity_yen_per_kwh;
         let yen_h = (tp.total_watts as f64 / 1000.0) * rate as f64;
+
+        // Interactive Timeline Reverse-Lookup Card (appears when hovering or pinning a point on a graph!)
+        let target_seq = self.perf_hovered_seq.or(self.perf_pinned_seq);
+        if let Some(seq) = target_seq {
+            let search_buf = self
+                .perf_frozen_buf
+                .as_ref()
+                .map(|(_, fs)| Arc::clone(fs))
+                .unwrap_or_else(|| Arc::clone(spike_frames));
+            if let Some(fr) = search_buf
+                .iter()
+                .find(|f| f.seq == seq)
+                .or_else(|| spike_frames.iter().find(|f| f.seq == seq))
+            {
+                let is_pinned = self.perf_pinned_seq == Some(seq);
+                adaptive_section_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let title = if ja {
+                            format!(
+                                "タイムライン逆引き  {}",
+                                fr.timestamp.format("%H:%M:%S")
+                            )
+                        } else {
+                            format!("TIMELINE  {}", fr.timestamp.format("%H:%M:%S"))
+                        };
+                        ui.label(RichText::new(title).size(13.0).strong().color(p.accent));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if is_pinned && compact_btn(ui, if ja { "× 固定解除" } else { "× UNPIN" }, p) {
+                                self.perf_pinned_seq = None;
+                                self.perf_frozen_buf = None;
+                            } else if !is_pinned {
+                                ui.label(
+                                    RichText::new(if ja { "クリックで固定" } else { "CLICK TO PIN" })
+                                        .size(9.5)
+                                        .color(p.ink_dim),
+                                );
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "CPU {:.1}%  ·  GPU {:.1}%  ·  RAM {:.1}%  ·  DISK {}",
+                            fr.total_cpu,
+                            fr.total_gpu,
+                            fr.total_ram_pct,
+                            format_rate_kbs(fr.total_disk_kbs)
+                        ))
+                        .monospace()
+                        .size(10.0)
+                        .color(p.ink_mid),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        for (lbl, ch) in [
+                            ("CPU", PerfTimelineChannel::Cpu),
+                            ("GPU", PerfTimelineChannel::Gpu),
+                            (if ja { "メモリ" } else { "RAM" }, PerfTimelineChannel::Memory),
+                            (if ja { "ディスク" } else { "DISK" }, PerfTimelineChannel::Disk),
+                        ] {
+                            if typo_switch(ui, lbl, self.perf_lookup_channel == ch, p) {
+                                self.perf_lookup_channel = ch;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    rule(ui, p);
+                    ui.add_space(3.0);
+
+                    let samples = match self.perf_lookup_channel {
+                        PerfTimelineChannel::Cpu => &fr.top_cpu,
+                        PerfTimelineChannel::Gpu => &fr.top_gpu,
+                        PerfTimelineChannel::Memory => &fr.top_mem,
+                        PerfTimelineChannel::Disk => &fr.top_disk,
+                    };
+                    if samples.is_empty() {
+                        ui.label(
+                            RichText::new(if ja { "該当プロセスなし" } else { "No active processes" })
+                                .size(10.5)
+                                .color(p.ink_dim),
+                        );
+                    } else {
+                        for s in samples.iter().take(5) {
+                            let val_str = match self.perf_lookup_channel {
+                                PerfTimelineChannel::Cpu => {
+                                    format!("CPU {:.1}%  ·  {:.0} MB  ·  PID {}", s.cpu_pct, s.memory_mb, s.pid)
+                                }
+                                PerfTimelineChannel::Gpu => {
+                                    format!("GPU {:.1}%  ·  CPU {:.1}%  ·  PID {}", s.gpu_pct, s.cpu_pct, s.pid)
+                                }
+                                PerfTimelineChannel::Memory => {
+                                    format!("{:.1} MB  ·  CPU {:.1}%  ·  PID {}", s.memory_mb, s.cpu_pct, s.pid)
+                                }
+                                PerfTimelineChannel::Disk => {
+                                    format!("{}  ·  PID {}", format_rate_kbs(s.disk_kbs), s.pid)
+                                }
+                            };
+                            if catalog_row(ui, &truncate_str(&s.name, 14), &val_str, true, p) {
+                                self.selected_pid = Some(s.pid);
+                                self.tab = ActiveTab::Processes;
+                                self.notify(format!("PID {} ({}) を開きました", s.pid, s.name));
+                            }
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+            }
+        }
 
         // Hardware & Detailed GPU Specs
         adaptive_section_frame(p).show(ui, |ui| {
@@ -3417,18 +3604,80 @@ impl TaskscopeApp {
                         );
                         if !inv.physical_drives.is_empty() {
                             ui.add_space(8.0);
-                            section_heading(ui, "PHYSICAL DRIVES", if ja { "搭載ドライブ" } else { "Physical Drives" }, p);
+                            section_heading(ui, "PHYSICAL DRIVES & SMART", if ja { "搭載ドライブ・寿命 (SMART)" } else { "Physical Drives & SMART" }, p);
                             ui.add_space(4.0);
+                            let mut any_smart = false;
                             for d in &inv.physical_drives {
                                 let t = d.temp_c.map(|v| format!(" · {:.0}°C", v)).unwrap_or_default();
                                 let sz = if d.size_gb > 0.0 { format!(" · {:.0} GB", d.size_gb) } else { String::new() };
+                                let fw = if !d.firmware.is_empty() { format!(" · FW {}", d.firmware) } else { String::new() };
                                 catalog_row(
                                     ui,
                                     d.media_type.label(),
-                                    &format!("{}{}{} ({})", d.model, sz, t, d.health),
+                                    &format!("{}{}{}{} ({})", d.model, sz, t, fw, d.health),
                                     false,
                                     p,
                                 );
+                                if let Some(wear) = d.wear_pct {
+                                    any_smart = true;
+                                    let remain = 100u8.saturating_sub(wear);
+                                    catalog_row(
+                                        ui,
+                                        if ja { "  残り寿命" } else { "  LIFE LEFT" },
+                                        &format!("{}% (劣化 {}%)", remain, wear),
+                                        false,
+                                        p,
+                                    );
+                                }
+                                if let Some(hrs) = d.power_on_hours {
+                                    any_smart = true;
+                                    let days = hrs / 24;
+                                    catalog_row(
+                                        ui,
+                                        if ja { "  通電時間" } else { "  POWER-ON" },
+                                        &if ja {
+                                            format!("{} 時間 (約 {} 日)", hrs, days)
+                                        } else {
+                                            format!("{} hrs ({} d)", hrs, days)
+                                        },
+                                        false,
+                                        p,
+                                    );
+                                }
+                                if let Some(tbw) = d.tbw_tb {
+                                    any_smart = true;
+                                    catalog_row(
+                                        ui,
+                                        if ja { "  総書込量" } else { "  WRITTEN" },
+                                        &format!("{:.1} TB", tbw),
+                                        false,
+                                        p,
+                                    );
+                                }
+                                let r_err = d.read_errors.unwrap_or(0);
+                                let w_err = d.write_errors.unwrap_or(0);
+                                if r_err > 0 || w_err > 0 {
+                                    catalog_row(
+                                        ui,
+                                        if ja { "  I/O エラー" } else { "  I/O ERRORS" },
+                                        &format!("Read {} · Write {}", r_err, w_err),
+                                        false,
+                                        p,
+                                    );
+                                }
+                            }
+                            if cfg!(windows) && !any_smart && !is_process_elevated() {
+                                ui.add_space(4.0);
+                                if action_btn(
+                                    ui,
+                                    if ja { "管理者権限で SMART 詳細 (寿命・通電時間) を取得" } else { "ELEVATE FOR SMART HEALTH" },
+                                    false,
+                                    p,
+                                ) {
+                                    if let Err(e) = relaunch_as_admin() {
+                                        self.notify(e);
+                                    }
+                                }
                             }
                         }
                         ui.add_space(8.0);
@@ -3489,6 +3738,44 @@ impl TaskscopeApp {
                         catalog_row(ui, if ja { "セッション累計" } else { "SESSION" }, &format!("{:.2} Wh", tp.session_wh), false, p);
                         if let Some(bp) = tp.battery_pct {
                             catalog_row(ui, if ja { "バッテリー" } else { "BATTERY" }, &format!("{:.0}% ({})", bp, if tp.battery_charging { "充電中 / AC" } else { "バッテリー駆動" }), false, p);
+                        }
+                        if inv.battery_health.present {
+                            let bh = &inv.battery_health;
+                            ui.add_space(6.0);
+                            section_heading(ui, "BATTERY HEALTH", if ja { "バッテリー健康度" } else { "Battery Health" }, p);
+                            ui.add_space(4.0);
+                            if let Some(hpct) = bh.health_pct {
+                                let deg = (100.0 - hpct).max(0.0);
+                                catalog_row(
+                                    ui,
+                                    if ja { "健康度" } else { "HEALTH" },
+                                    &if ja {
+                                        format!("{:.1}%  (劣化 {:.1}%)", hpct, deg)
+                                    } else {
+                                        format!("{:.1}%  ({:.1}% wear)", hpct, deg)
+                                    },
+                                    false,
+                                    p,
+                                );
+                            }
+                            if let (Some(full), Some(design)) = (bh.full_charge_capacity_mwh, bh.design_capacity_mwh) {
+                                catalog_row(
+                                    ui,
+                                    if ja { "満充電 / 設計容量" } else { "CAPACITY" },
+                                    &format!("{} / {} mWh", full, design),
+                                    false,
+                                    p,
+                                );
+                            }
+                            if let Some(cyc) = bh.cycle_count {
+                                catalog_row(
+                                    ui,
+                                    if ja { "充放電サイクル" } else { "CYCLE COUNT" },
+                                    &if ja { format!("{} 回", cyc) } else { format!("{} cycles", cyc) },
+                                    false,
+                                    p,
+                                );
+                            }
                         }
                     }
                     ChassisPart::Network => {
@@ -3567,17 +3854,67 @@ impl TaskscopeApp {
     }
 
     // -----------------------------------------------------------------------
-    // TAB 4: STARTUP APPS (Left-Aligned Bordered DataGrid + Enable/Disable Toggle)
+    // TAB 4: STARTUP APPS (Boot Diagnostics + Startup Latency + Enable/Disable)
     // -----------------------------------------------------------------------
-    fn render_startup_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
+    fn render_startup_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        snap: &MonitorSnapshot,
+        p: &Palette,
+    ) {
         let ja = self.ja();
-        let entries = self
+        let (entries, boot_diag) = self
             .shared
             .lock()
-            .map(|s| s.startup_entries.clone())
+            .map(|s| (s.startup_entries.clone(), s.boot_diag.clone()))
             .unwrap_or_default();
         let q = self.startup_query.trim().to_lowercase();
         let masked = self.store.settings.privacy_mask;
+
+        // Match startup commands against currently running processes for live boot-offset & memory
+        let mut proc_by_exe: HashMap<String, (u32, f64, u64)> = HashMap::with_capacity(snap.processes.len());
+        for pr in &snap.processes {
+            let key = pr.name.to_lowercase();
+            let boot_off = snap.uptime_secs.saturating_sub(pr.run_secs);
+            proc_by_exe
+                .entry(key)
+                .and_modify(|e| {
+                    e.1 += pr.memory_mb;
+                    e.2 = e.2.min(boot_off);
+                })
+                .or_insert((pr.pid, pr.memory_mb, boot_off));
+        }
+
+        let match_running_startup = |ent: &crate::monitor::StartupEntry| -> Option<(u32, f64, u64)> {
+            let cmd_clean = ent.command.trim().trim_start_matches('"');
+            let exe_part = cmd_clean
+                .split('"')
+                .next()
+                .unwrap_or(cmd_clean)
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            if let Some(fname) = std::path::Path::new(exe_part)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_lowercase())
+            {
+                if let Some(&hit) = proc_by_exe.get(&fname) {
+                    return Some(hit);
+                }
+            }
+            let name_exe = format!("{}.exe", ent.name.to_lowercase());
+            if let Some(&hit) = proc_by_exe.get(&name_exe) {
+                return Some(hit);
+            }
+            proc_by_exe.get(&ent.name.to_lowercase()).copied()
+        };
+
+        let enabled_cnt = entries.iter().filter(|e| e.enabled).count();
+        let running_cnt = entries
+            .iter()
+            .filter(|e| e.enabled && match_running_startup(e).is_some())
+            .count();
 
         let filtered: Vec<_> = entries
             .iter()
@@ -3605,7 +3942,7 @@ impl TaskscopeApp {
             section_heading(
                 ui,
                 "STARTUP",
-                if ja { "スタートアップ アプリ一覧" } else { "Windows startup apps" },
+                if ja { "スタートアップ アプリ一覧" } else { "Startup apps" },
                 p,
             );
             ui.add_space(12.0);
@@ -3642,12 +3979,81 @@ impl TaskscopeApp {
                 );
             });
         });
-        ui.add_space(10.0);
+
+        // Compact Boot Latency & BIOS Summary Strip
+        ui.add_space(6.0);
+        adaptive_section_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(14.0, 4.0);
+                if let Some(bios_ms) = boot_diag.bios_post_ms {
+                    ui.label(
+                        RichText::new(if ja {
+                            format!("最後の BIOS 時間: {:.1} 秒", bios_ms as f64 / 1000.0)
+                        } else {
+                            format!("LAST BIOS TIME: {:.1} s", bios_ms as f64 / 1000.0)
+                        })
+                        .size(11.5)
+                        .strong()
+                        .color(p.ink),
+                    );
+                }
+                if let (Some(main_ms), Some(post_ms)) = (boot_diag.main_path_ms, boot_diag.post_boot_ms) {
+                    ui.label(
+                        RichText::new(if ja {
+                            format!(
+                                "OS 起動: {:.1} 秒  +  スタートアップ読込: {:.1} 秒",
+                                main_ms as f64 / 1000.0,
+                                post_ms as f64 / 1000.0
+                            )
+                        } else {
+                            format!(
+                                "OS BOOT: {:.1} s  +  POST-BOOT: {:.1} s",
+                                main_ms as f64 / 1000.0,
+                                post_ms as f64 / 1000.0
+                            )
+                        })
+                        .monospace()
+                        .size(10.5)
+                        .color(p.accent),
+                    );
+                } else if boot_diag.boot_unix_secs > 0 {
+                    let boot_dt = chrono::DateTime::from_timestamp(boot_diag.boot_unix_secs as i64, 0)
+                        .map(|u| u.with_timezone(&chrono::Local));
+                    if let Some(dt) = boot_dt {
+                        ui.label(
+                            RichText::new(if ja {
+                                format!("前回起動: {}", dt.format("%m/%d %H:%M:%S"))
+                            } else {
+                                format!("LAST BOOT: {}", dt.format("%m/%d %H:%M:%S"))
+                            })
+                            .monospace()
+                            .size(10.5)
+                            .color(p.ink_mid),
+                        );
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(if ja {
+                            format!("有効 {} 件  ·  稼働中 {} 件", enabled_cnt, running_cnt)
+                        } else {
+                            format!("{} ENABLED  ·  {} RUNNING", enabled_cnt, running_cnt)
+                        })
+                        .monospace()
+                        .size(10.0)
+                        .color(p.ink_dim),
+                    );
+                });
+            });
+        });
+        ui.add_space(8.0);
 
         enum StartupAction {
             Toggle(String, String, bool),
             Copy(String, String),
             Open(String),
+            JumpPid(u32),
         }
         let mut pending_act: Option<StartupAction> = None;
 
@@ -3658,11 +4064,12 @@ impl TaskscopeApp {
             .inner_margin(egui::Margin::same(1.0))
             .show(ui, |ui| {
                 let w = ui.available_width();
-                let c_name = (w * 0.21).clamp(165.0, 240.0);
-                let c_status = 84.0_f32;
-                let c_src = 160.0_f32;
-                let c_act = 128.0_f32;
-                let c_cmd = (w - c_name - c_status - c_src - c_act).max(150.0);
+                let c_name = (w * 0.19).clamp(155.0, 225.0);
+                let c_status = 78.0_f32;
+                let c_delay = 148.0_f32;
+                let c_src = 142.0_f32;
+                let c_act = 124.0_f32;
+                let c_cmd = (w - c_name - c_status - c_delay - c_src - c_act).max(130.0);
 
                 let inner_r = (p.card_radius - 1.0).max(0.0);
                 let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
@@ -3683,10 +4090,11 @@ impl TaskscopeApp {
                 );
 
                 let hx_status = hrect.min.x + c_name;
-                let hx_src = hx_status + c_status;
+                let hx_delay = hx_status + c_status;
+                let hx_src = hx_delay + c_delay;
                 let hx_cmd = hx_src + c_src;
                 let hx_act = hx_cmd + c_cmd;
-                for &vx in &[hx_status, hx_src, hx_cmd, hx_act] {
+                for &vx in &[hx_status, hx_delay, hx_src, hx_cmd, hx_act] {
                     hp.line_segment(
                         [Pos2::new(vx, hrect.min.y + 5.0), Pos2::new(vx, hrect.max.y - 5.0)],
                         Stroke::new(1.0_f32, p.hairline),
@@ -3706,6 +4114,13 @@ impl TaskscopeApp {
                     Pos2::new(hx_status + 10.0, hcy),
                     Align2::LEFT_CENTER,
                     if ja { "状態" } else { "STATUS" },
+                    hf.clone(),
+                    p.ink_dim,
+                );
+                hp.text(
+                    Pos2::new(hx_delay + 10.0, hcy),
+                    Align2::LEFT_CENTER,
+                    if ja { "起動遅延 / 負荷" } else { "BOOT IMPACT" },
                     hf.clone(),
                     p.ink_dim,
                 );
@@ -3742,19 +4157,54 @@ impl TaskscopeApp {
                             let ent = filtered[idx];
                             let cmd_disp = mask_path(&ent.command, masked);
                             let src_disp = localize_startup_source(&ent.source, ja);
+                            let running_hit = match_running_startup(ent);
+
+                            let (delay_text, delay_col) = if let Some(ms) = ent.delay_ms {
+                                let txt = if ms >= 1000 {
+                                    format!("+{:.2} s", ms as f64 / 1000.0)
+                                } else {
+                                    format!("+{} ms", ms)
+                                };
+                                let col = if ms >= 1500 {
+                                    p.danger
+                                } else if ms >= 400 {
+                                    p.warn
+                                } else {
+                                    p.ink_mid
+                                };
+                                (txt, col)
+                            } else if let Some((_, mem_mb, boot_off)) = running_hit {
+                                let txt = if boot_off <= 300 {
+                                    if ja {
+                                        format!("起動 +{}s · {:.0}MB", boot_off, mem_mb)
+                                    } else {
+                                        format!("+{}s · {:.0}MB", boot_off, mem_mb)
+                                    }
+                                } else if ja {
+                                    format!("稼働中 · {:.0}MB", mem_mb)
+                                } else {
+                                    format!("ACTIVE · {:.0}MB", mem_mb)
+                                };
+                                let col = if mem_mb >= 300.0 { p.warn } else { p.accent };
+                                (txt, col)
+                            } else {
+                                ("—".into(), p.ink_dim)
+                            };
 
                             let (rect, _) =
                                 ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
 
                             let x0 = rect.min.x;
                             let x_st = x0 + c_name;
-                            let x1 = x_st + c_status;
+                            let x_dl = x_st + c_status;
+                            let x1 = x_dl + c_delay;
                             let x2 = x1 + c_src;
                             let x3 = x2 + c_cmd;
                             let cy = rect.center().y;
 
-                            // Interactive area excludes Status button & Action buttons so clicks never collide
+                            // Interactive areas exclude Status & Action buttons so clicks never collide
                             let name_info_rect = Rect::from_min_max(rect.min, Pos2::new(x_st, rect.max.y));
+                            let delay_info_rect = Rect::from_min_max(Pos2::new(x_dl, rect.min.y), Pos2::new(x1, rect.max.y));
                             let cmd_info_rect = Rect::from_min_max(Pos2::new(x1, rect.min.y), Pos2::new(x3, rect.max.y));
                             let row_resp = ui.interact(
                                 cmd_info_rect,
@@ -3766,15 +4216,28 @@ impl TaskscopeApp {
                                 ui.id().with(("startup_name", idx)),
                                 Sense::click(),
                             );
+                            let delay_resp = ui.interact(
+                                delay_info_rect,
+                                ui.id().with(("startup_delay", idx)),
+                                Sense::click(),
+                            );
+                            if running_hit.is_some() && delay_resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if let Some((pid, _, _)) = running_hit {
+                                if delay_resp.clicked() {
+                                    pending_act = Some(StartupAction::JumpPid(pid));
+                                }
+                            }
 
                             let pt = ui.painter();
-                            if row_resp.hovered() || name_resp.hovered() || ui.rect_contains_pointer(rect) {
+                            if row_resp.hovered() || name_resp.hovered() || delay_resp.hovered() || ui.rect_contains_pointer(rect) {
                                 pt.rect_filled(rect, Rounding::ZERO, p.hover);
                             } else if idx % 2 == 1 {
                                 pt.rect_filled(rect, Rounding::ZERO, p.row_alt);
                             }
 
-                            for &vx in &[x_st, x1, x2, x3] {
+                            for &vx in &[x_st, x_dl, x1, x2, x3] {
                                 pt.line_segment(
                                     [Pos2::new(vx, rect.min.y), Pos2::new(vx, rect.max.y)],
                                     Stroke::new(0.8_f32, vdiv),
@@ -3792,6 +4255,18 @@ impl TaskscopeApp {
                                 &ent.name,
                                 FontId::proportional(12.0),
                                 name_col,
+                            );
+
+                            pt.with_clip_rect(Rect::from_min_max(
+                                Pos2::new(x_dl + 10.0, rect.min.y),
+                                Pos2::new(x1 - 8.0, rect.max.y),
+                            ))
+                            .text(
+                                Pos2::new(x_dl + 10.0, cy),
+                                Align2::LEFT_CENTER,
+                                &delay_text,
+                                FontId::monospace(10.0),
+                                delay_col,
                             );
 
                             pt.with_clip_rect(Rect::from_min_max(
@@ -3826,7 +4301,7 @@ impl TaskscopeApp {
                             // Interactive Enable/Disable toggle pill inside Status column
                             let st_rect = Rect::from_min_max(
                                 Pos2::new(x_st + 8.0, rect.min.y),
-                                Pos2::new(x1 - 8.0, rect.max.y),
+                                Pos2::new(x_dl - 8.0, rect.max.y),
                             );
                             let mut st_ui = ui.new_child(
                                 egui::UiBuilder::new()
@@ -3895,8 +4370,9 @@ impl TaskscopeApp {
                 StartupAction::Toggle(name, src, next_en) => {
                     match set_startup_enabled(&name, &src, next_en) {
                         Ok(()) => {
-                            let updated = refresh_startup_entries();
+                            let mut updated = refresh_startup_entries();
                             if let Ok(mut st) = self.shared.lock() {
+                                apply_boot_delays_to_startup(&mut updated, &st.boot_diag.app_delays_ms);
                                 st.startup_entries = updated;
                                 st.push_alert(
                                     "STARTUP",
@@ -3936,6 +4412,11 @@ impl TaskscopeApp {
                     if let Err(e) = open_file_location(&cmd) {
                         self.notify(e);
                     }
+                }
+                StartupAction::JumpPid(pid) => {
+                    self.selected_pid = Some(pid);
+                    self.tab = ActiveTab::Processes;
+                    self.notify(format!("PID {} を開きました", pid));
                 }
             }
         }
@@ -4619,13 +5100,13 @@ impl TaskscopeApp {
 
     fn render_diag_spike_replay(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ja = self.ja();
-        let frames: Vec<_> = self
+        let live_frames = self
             .shared
             .lock()
-            .map(|s| s.spike_frames.iter().cloned().collect())
-            .unwrap_or_default();
+            .map(|s| Arc::clone(&s.spike_frames))
+            .unwrap_or_else(|_| Arc::new(VecDeque::new()));
 
-        if frames.is_empty() {
+        if live_frames.is_empty() {
             adaptive_section_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
@@ -4641,6 +5122,14 @@ impl TaskscopeApp {
             return;
         }
 
+        // Use frozen snapshot while paused or hovering over the chart so the inspected moment NEVER shifts away!
+        let frames_arc = if let Some(frozen) = &self.spike_frozen_frames {
+            Arc::clone(frozen)
+        } else {
+            Arc::clone(&live_frames)
+        };
+        let frames = frames_arc.as_ref();
+
         let peak_idx = frames
             .iter()
             .enumerate()
@@ -4652,10 +5141,12 @@ impl TaskscopeApp {
             .map(|(i, _)| i)
             .unwrap_or(frames.len() - 1);
 
-        let sel_idx = self
-            .selected_spike_idx
-            .map(|i| i.min(frames.len() - 1))
-            .unwrap_or(frames.len() - 1);
+        // Resolve locked frame by monotonic seq (never shifts as new frames arrive!)
+        let pinned_idx = self
+            .selected_spike_seq
+            .and_then(|seq| frames.iter().position(|fr| fr.seq == seq));
+
+        let is_frozen = self.spike_frozen_frames.is_some();
 
         ui.horizontal(|ui| {
             section_heading(
@@ -4669,8 +5160,34 @@ impl TaskscopeApp {
                 p,
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if action_btn(ui, if ja { "最新へ" } else { "LIVE" }, self.selected_spike_idx.is_none(), p) {
-                    self.selected_spike_idx = None;
+                if action_btn(
+                    ui,
+                    if ja { "最新へ" } else { "LIVE" },
+                    self.selected_spike_seq.is_none() && !self.spike_manual_pause,
+                    p,
+                ) {
+                    self.selected_spike_seq = None;
+                    self.spike_manual_pause = false;
+                    self.spike_frozen_frames = None;
+                }
+                if action_btn(
+                    ui,
+                    if self.spike_manual_pause {
+                        if ja { "再開" } else { "RESUME" }
+                    } else if ja {
+                        "一時停止"
+                    } else {
+                        "PAUSE"
+                    },
+                    self.spike_manual_pause,
+                    p,
+                ) {
+                    self.spike_manual_pause = !self.spike_manual_pause;
+                    if self.spike_manual_pause {
+                        self.spike_frozen_frames = Some(Arc::clone(&live_frames));
+                    } else if self.selected_spike_seq.is_none() {
+                        self.spike_frozen_frames = None;
+                    }
                 }
                 if action_btn(
                     ui,
@@ -4682,11 +5199,22 @@ impl TaskscopeApp {
                     false,
                     p,
                 ) {
-                    self.selected_spike_idx = Some(peak_idx);
+                    self.selected_spike_seq = Some(frames[peak_idx].seq);
+                    self.spike_frozen_frames = Some(Arc::clone(&frames_arc));
+                }
+                if is_frozen {
+                    ui.label(
+                        RichText::new(if ja { "表示固定中" } else { "FROZEN" })
+                            .monospace()
+                            .size(9.5)
+                            .color(p.accent),
+                    );
                 }
             });
         });
         ui.add_space(8.0);
+
+        let mut hover_preview_idx: Option<usize> = None;
 
         // Interactive Timeline Scrubber Card
         adaptive_section_frame(p).show(ui, |ui| {
@@ -4699,7 +5227,7 @@ impl TaskscopeApp {
                 rect.shrink(0.5),
                 Rounding::same(p.radius),
                 p.well,
-                Stroke::new(1.0_f32, p.hairline),
+                Stroke::new(1.0_f32, if resp.hovered() { p.accent } else { p.hairline }),
             );
 
             // Grid lines (25% / 50% / 75%)
@@ -4717,20 +5245,37 @@ impl TaskscopeApp {
             let bar_step = inner_w / n.max(1) as f32;
             let bar_w = (bar_step - 1.5).max(2.0);
 
+            // Auto-freeze viewport while hovering so the bar under the cursor NEVER drifts away!
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if self.spike_frozen_frames.is_none() {
+                    self.spike_frozen_frames = Some(Arc::clone(&live_frames));
+                }
+                if let Some(hp) = resp.hover_pos() {
+                    let rel = ((hp.x - inner_l) / inner_w).clamp(0.0, 0.9999);
+                    hover_preview_idx = Some(((rel * n as f32) as usize).min(n - 1));
+                }
+            } else if !self.spike_manual_pause && self.selected_spike_seq.is_none() {
+                self.spike_frozen_frames = None;
+            }
+
             if resp.clicked() || resp.dragged() {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     let rel = ((pos.x - inner_l) / inner_w).clamp(0.0, 0.9999);
-                    let idx = (rel * n as f32) as usize;
-                    self.selected_spike_idx = Some(idx.min(n - 1));
+                    let idx = ((rel * n as f32) as usize).min(n - 1);
+                    self.selected_spike_seq = Some(frames[idx].seq);
+                    if self.spike_frozen_frames.is_none() {
+                        self.spike_frozen_frames = Some(Arc::clone(&frames_arc));
+                    }
                 }
             }
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
 
-            let cur_sel = self
-                .selected_spike_idx
-                .map(|i| i.min(n - 1))
+            let cur_sel = hover_preview_idx
+                .or(pinned_idx)
+                .or_else(|| {
+                    self.selected_spike_seq
+                        .and_then(|seq| frames.iter().position(|fr| fr.seq == seq))
+                })
                 .unwrap_or(n - 1);
 
             for (i, fr) in frames.iter().enumerate() {
@@ -4742,6 +5287,8 @@ impl TaskscopeApp {
                 );
                 let col = if i == cur_sel {
                     p.accent
+                } else if Some(i) == pinned_idx {
+                    with_alpha(p.accent, 210)
                 } else if i == peak_idx {
                     p.warn
                 } else if fr.total_cpu >= 60.0 {
@@ -4756,7 +5303,7 @@ impl TaskscopeApp {
             let sel_x = inner_l + (cur_sel as f32 + 0.5) * bar_step;
             pt.line_segment(
                 [Pos2::new(sel_x, rect.min.y + 2.0), Pos2::new(sel_x, rect.max.y - 2.0)],
-                Stroke::new(1.2_f32, p.accent),
+                Stroke::new(1.4_f32, p.accent),
             );
 
             ui.add_space(6.0);
@@ -4765,17 +5312,19 @@ impl TaskscopeApp {
                 ui.label(
                     RichText::new(if ja {
                         format!(
-                            "選択時刻 {}  ·  CPU {:.1}%  ·  メモリ {:.1}%  ·  ディスク {}",
+                            "選択時刻 {}  ·  CPU {:.1}%  ·  GPU {:.1}%  ·  メモリ {:.1}%  ·  ディスク {}",
                             f.timestamp.format("%H:%M:%S"),
                             f.total_cpu,
+                            f.total_gpu,
                             f.total_ram_pct,
                             format_rate_kbs(f.total_disk_kbs)
                         )
                     } else {
                         format!(
-                            "FRAME {}  ·  CPU {:.1}%  ·  RAM {:.1}%  ·  DISK {}",
+                            "FRAME {}  ·  CPU {:.1}%  ·  GPU {:.1}%  ·  RAM {:.1}%  ·  DISK {}",
                             f.timestamp.format("%H:%M:%S"),
                             f.total_cpu,
+                            f.total_gpu,
                             f.total_ram_pct,
                             format_rate_kbs(f.total_disk_kbs)
                         )
@@ -4788,6 +5337,7 @@ impl TaskscopeApp {
                     for (lja, len, sm) in [
                         ("ディスク上位", "TOP DISK", SpikeMetric::Disk),
                         ("メモリ上位", "TOP RAM", SpikeMetric::Memory),
+                        ("GPU 上位", "TOP GPU", SpikeMetric::Gpu),
                         ("CPU 上位", "TOP CPU", SpikeMetric::Cpu),
                     ] {
                         if typo_switch(ui, if ja { lja } else { len }, self.spike_metric == sm, p) {
@@ -4800,9 +5350,16 @@ impl TaskscopeApp {
 
         ui.add_space(10.0);
 
-        let f = &frames[sel_idx];
+        let display_idx = hover_preview_idx
+            .or_else(|| {
+                self.selected_spike_seq
+                    .and_then(|seq| frames.iter().position(|fr| fr.seq == seq))
+            })
+            .unwrap_or(frames.len() - 1);
+        let f = &frames[display_idx];
         let samples = match self.spike_metric {
             SpikeMetric::Cpu => &f.top_cpu,
+            SpikeMetric::Gpu => &f.top_gpu,
             SpikeMetric::Memory => &f.top_mem,
             SpikeMetric::Disk => &f.top_disk,
         };
@@ -4848,7 +5405,13 @@ impl TaskscopeApp {
                 hp.text(Pos2::new(hrect.min.x + 12.0, hcy), Align2::LEFT_CENTER, "#", hf.clone(), p.ink_dim);
                 hp.text(Pos2::new(hx1 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "プロセス名" } else { "PROCESS" }, hf.clone(), p.ink_dim);
                 hp.text(Pos2::new(hx3 - 8.0, hcy), Align2::RIGHT_CENTER, "PID", hf.clone(), p.ink_dim);
-                hp.text(Pos2::new(hx4 - 8.0, hcy), Align2::RIGHT_CENTER, "CPU", hf.clone(), p.ink_dim);
+                hp.text(
+                    Pos2::new(hx4 - 8.0, hcy),
+                    Align2::RIGHT_CENTER,
+                    if self.spike_metric == SpikeMetric::Gpu { "GPU" } else { "CPU" },
+                    hf.clone(),
+                    p.ink_dim,
+                );
                 hp.text(Pos2::new(hx5 - 8.0, hcy), Align2::RIGHT_CENTER, if ja { "メモリ" } else { "MEMORY" }, hf.clone(), p.ink_dim);
                 hp.text(Pos2::new(hx6 - 8.0, hcy), Align2::RIGHT_CENTER, if ja { "ディスク" } else { "DISK" }, hf.clone(), p.ink_dim);
                 hp.text(Pos2::new(hx6 + 10.0, hcy), Align2::LEFT_CENTER, if ja { "操作" } else { "ACTIONS" }, hf, p.ink_dim);
@@ -4878,7 +5441,12 @@ impl TaskscopeApp {
                     pt.with_clip_rect(Rect::from_min_max(Pos2::new(x1 + 10.0, rect.min.y), Pos2::new(x2 - 8.0, rect.max.y)))
                         .text(Pos2::new(x1 + 10.0, cy), Align2::LEFT_CENTER, &s.name, FontId::proportional(12.0), p.ink);
                     pt.text(Pos2::new(x3 - 8.0, cy), Align2::RIGHT_CENTER, s.pid.to_string(), FontId::monospace(10.0), p.ink_dim);
-                    pt.text(Pos2::new(x4 - 8.0, cy), Align2::RIGHT_CENTER, format!("{:.1}%", s.cpu_pct), FontId::monospace(10.5), if s.cpu_pct >= 12.0 { p.ink } else { p.ink_mid });
+                    let pct_val = if self.spike_metric == SpikeMetric::Gpu {
+                        s.gpu_pct
+                    } else {
+                        s.cpu_pct
+                    };
+                    pt.text(Pos2::new(x4 - 8.0, cy), Align2::RIGHT_CENTER, format!("{:.1}%", pct_val), FontId::monospace(10.5), if pct_val >= 12.0 { p.ink } else { p.ink_mid });
                     pt.text(Pos2::new(x5 - 8.0, cy), Align2::RIGHT_CENTER, format!("{:.1} MB", s.memory_mb), FontId::monospace(10.5), p.ink_mid);
                     pt.text(Pos2::new(x6 - 8.0, cy), Align2::RIGHT_CENTER, format_rate_kbs(s.disk_kbs), FontId::monospace(10.0), p.ink_dim);
                     pt.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(0.8_f32, vdiv));
