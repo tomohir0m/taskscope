@@ -3,7 +3,8 @@ use eframe::egui;
 use std::fs::{self, File};
 #[cfg(windows)]
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -98,6 +99,19 @@ impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
     }
 }
 
+/// Deletes the file or directory at the path when dropped (best effort).
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if self.0.is_dir() {
+            let _ = fs::remove_dir_all(&self.0);
+        } else if self.0.exists() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
 fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
@@ -133,9 +147,32 @@ impl UpdaterShared {
     }
 }
 
-/// Removes leftover `taskscope.exe.old` / `.new` files from a prior self-update.
+/// If `exe` lives at `<Name>.app/Contents/MacOS/<bin>`, returns the `<Name>.app` bundle path.
+pub fn enclosing_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    let contents = macos_dir.parent()?;
+    let bundle = contents.parent()?;
+    let is_app = bundle
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("app"))
+        .unwrap_or(false);
+    if macos_dir.file_name()? == "MacOS" && contents.file_name()? == "Contents" && is_app {
+        Some(bundle.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Removes leftover `taskscope.exe.old` / `.new` files (and a replaced `.app.old`
+/// bundle on macOS) from a prior self-update.
 pub fn cleanup_old_binary() {
     if let Ok(cur) = std::env::current_exe() {
+        if let Some(bundle) = enclosing_app_bundle(&cur) {
+            let old_bundle = PathBuf::from(format!("{}.old", bundle.display()));
+            if old_bundle.is_dir() {
+                let _ = fs::remove_dir_all(&old_bundle);
+            }
+        }
         let old = PathBuf::from(format!("{}.old", cur.display()));
         let new_tmp = PathBuf::from(format!("{}.new", cur.display()));
         if old.exists() {
@@ -500,6 +537,146 @@ mod win_http {
     }
 }
 
+#[cfg(not(windows))]
+mod unix_install {
+    use super::{enclosing_app_bundle, ReleaseInfo, RemoveOnDrop};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn set_executable(path: &Path) -> Result<(), String> {
+        let mut perm = fs::metadata(path)
+            .map_err(|e| format!("Cannot stat {}: {}", path.display(), e))?
+            .permissions();
+        perm.set_mode(perm.mode() | 0o755);
+        fs::set_permissions(path, perm)
+            .map_err(|e| format!("Cannot mark {} executable: {}", path.display(), e))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
+        // ditto ships with every macOS and, unlike unzip, preserves the symlinks,
+        // extended attributes and code signature resources inside an .app bundle.
+        let status = Command::new("/usr/bin/ditto")
+            .args(["-x", "-k"])
+            .arg(zip)
+            .arg(dest)
+            .status()
+            .map_err(|e| format!("Failed to run ditto: {}", e))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("Failed to unpack macOS update archive".into())
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
+        let status = Command::new("unzip")
+            .args(["-o", "-q"])
+            .arg(zip)
+            .arg("-d")
+            .arg(dest)
+            .status()
+            .map_err(|e| format!("Failed to run unzip: {}", e))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("Failed to unpack update archive".into())
+        }
+    }
+
+    /// Moves `target` aside to `backup`, then moves `replacement` into `target`.
+    /// Rolls back if the second step fails. Works for files and directories.
+    fn swap_into_place(target: &Path, replacement: &Path, backup: &Path) -> Result<(), String> {
+        if backup.is_dir() {
+            let _ = fs::remove_dir_all(backup);
+        } else if backup.exists() {
+            let _ = fs::remove_file(backup);
+        }
+        fs::rename(target, backup)
+            .map_err(|e| format!("Failed to stage old version: {}", e))?;
+        if let Err(e) = fs::rename(replacement, target) {
+            let _ = fs::rename(backup, target);
+            return Err(format!("Failed to install new version: {}", e));
+        }
+        Ok(())
+    }
+
+    pub fn install(
+        info: &ReleaseInfo,
+        cur_exe: &Path,
+        new_path: &Path,
+        old_path: &Path,
+    ) -> Result<(), String> {
+        let bundle = enclosing_app_bundle(cur_exe);
+
+        if !info.asset_name.to_lowercase().ends_with(".zip") {
+            // Plain binary asset, downloaded next to the current one.
+            set_executable(new_path)?;
+            swap_into_place(cur_exe, new_path, old_path)?;
+            Command::new(cur_exe)
+                .spawn()
+                .map_err(|e| format!("Updated, but failed to relaunch: {}", e))?;
+            return Ok(());
+        }
+
+        // Stage beside the install location so the final swap is a same-volume rename.
+        let install_dir = bundle
+            .as_deref()
+            .unwrap_or(cur_exe)
+            .parent()
+            .ok_or_else(|| "Cannot determine install folder".to_string())?
+            .to_path_buf();
+        let stage = install_dir.join(format!(".taskscope-update-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&stage);
+        fs::create_dir_all(&stage).map_err(|e| {
+            format!(
+                "Cannot write to {} (move TASKSCOPE to a writable folder): {}",
+                install_dir.display(),
+                e
+            )
+        })?;
+        let _stage_guard = RemoveOnDrop(stage.clone());
+        extract_zip(new_path, &stage)?;
+
+        let new_app = stage.join("TASKSCOPE.app");
+        let new_app_bin = new_app.join("Contents/MacOS/taskscope");
+
+        match bundle {
+            Some(bundle) => {
+                // Replace the whole bundle so its code signature stays consistent.
+                if !new_app_bin.is_file() {
+                    return Err("TASKSCOPE.app not found in update archive".into());
+                }
+                let old_bundle = PathBuf::from(format!("{}.old", bundle.display()));
+                swap_into_place(&bundle, &new_app, &old_bundle)?;
+                // This process keeps running from <bundle>.old until it exits;
+                // cleanup_old_binary() removes it on the next launch.
+                Command::new("/usr/bin/open")
+                    .arg("-n")
+                    .arg(&bundle)
+                    .spawn()
+                    .map_err(|e| format!("Updated, but failed to relaunch: {}", e))?;
+            }
+            None => {
+                // Running as a bare binary (e.g. from target/ or ~/bin): take just the executable.
+                let bin = [new_app_bin, stage.join("taskscope")]
+                    .into_iter()
+                    .find(|p| p.is_file())
+                    .ok_or_else(|| "taskscope binary not found in update archive".to_string())?;
+                set_executable(&bin)?;
+                swap_into_place(cur_exe, &bin, old_path)?;
+                Command::new(cur_exe)
+                    .spawn()
+                    .map_err(|e| format!("Updated, but failed to relaunch: {}", e))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn open_releases_page() {
     win_http::open_url(RELEASES_PAGE_URL);
 }
@@ -721,6 +898,9 @@ pub fn download_and_install(
                 .map_err(|e| format!("Cannot locate current executable: {}", e))?;
             let new_path = PathBuf::from(format!("{}.new", cur_exe.display()));
             let old_path = PathBuf::from(format!("{}.old", cur_exe.display()));
+            // Removes the partial/rejected download on every exit path. After a successful
+            // install the file has been renamed away, so this is a no-op.
+            let _new_guard = RemoveOnDrop(new_path.clone());
 
             // Resolve the expected checksum first: never install a binary we cannot verify.
             let expected_sha256 = resolve_expected_sha256(&info)?;
@@ -763,31 +943,22 @@ pub fn download_and_install(
             drop(file);
             let actual_sha256 = to_hex(&sha2::Digest::finalize(hasher));
 
-            let bytes_written = match dl_res.and_then(|n| {
+            let bytes_written = dl_res.and_then(|n| {
                 flush_res.map_err(|e| format!("Write error: {}", e))?;
                 Ok(n)
-            }) {
-                Ok(n) => n,
-                Err(e) => {
-                    let _ = fs::remove_file(&new_path);
-                    return Err(e);
-                }
-            };
+            })?;
 
             // Verify PE binary integrity ("MZ" magic + plausible size + exact size if reported)
             if bytes_written < 512 * 1024 {
-                let _ = fs::remove_file(&new_path);
                 return Err(format!("Downloaded file too small ({} bytes)", bytes_written));
             }
             if expected > 0 && bytes_written != expected {
-                let _ = fs::remove_file(&new_path);
                 return Err(format!(
                     "Incomplete download ({} / {} bytes)",
                     bytes_written, expected
                 ));
             }
             if actual_sha256 != expected_sha256 {
-                let _ = fs::remove_file(&new_path);
                 return Err(format!(
                     "Checksum mismatch: the download may be corrupted or tampered with (expected {}, got {})",
                     expected_sha256, actual_sha256
@@ -800,7 +971,6 @@ pub fn download_and_install(
                     .and_then(|mut f| f.read_exact(&mut magic))
                     .map_err(|e| format!("Read verification failed: {}", e))?;
                 if &magic != b"MZ" {
-                    let _ = fs::remove_file(&new_path);
                     return Err("Downloaded file is not a valid Windows executable".into());
                 }
             }
@@ -823,7 +993,6 @@ pub fn download_and_install(
                 if let Err(e) = fs::rename(&new_path, &cur_exe) {
                     // Roll back so the user is never left without an executable
                     let _ = fs::rename(&old_path, &cur_exe);
-                    let _ = fs::remove_file(&new_path);
                     return Err(format!("Failed to install new executable: {}", e));
                 }
 
@@ -834,50 +1003,7 @@ pub fn download_and_install(
             }
 
             #[cfg(not(windows))]
-            {
-                let is_zip = info.asset_name.to_lowercase().ends_with(".zip");
-                let extracted_bin = if is_zip {
-                    let tmp_dir = std::env::temp_dir().join("taskscope_update_stage");
-                    let _ = fs::remove_dir_all(&tmp_dir);
-                    fs::create_dir_all(&tmp_dir)
-                        .map_err(|e| format!("Failed to create staging dir: {}", e))?;
-                    let status = Command::new("unzip")
-                        .args(["-o", "-q"])
-                        .arg(&new_path)
-                        .arg("-d")
-                        .arg(&tmp_dir)
-                        .status()
-                        .map_err(|e| format!("unzip failed: {}", e))?;
-                    let _ = fs::remove_file(&new_path);
-                    if !status.success() {
-                        return Err("Failed to unpack macOS update archive".into());
-                    }
-                    let app_bin = tmp_dir.join("TASKSCOPE.app/Contents/MacOS/taskscope");
-                    let raw_bin = tmp_dir.join("taskscope");
-                    if app_bin.exists() {
-                        app_bin
-                    } else if raw_bin.exists() {
-                        raw_bin
-                    } else {
-                        return Err("Updated taskscope binary not found in archive".into());
-                    }
-                } else {
-                    new_path.clone()
-                };
-
-                let _ = Command::new("chmod").args(["+x"]).arg(&extracted_bin).status();
-                if old_path.exists() {
-                    let _ = fs::remove_file(&old_path);
-                }
-                fs::rename(&cur_exe, &old_path)
-                    .map_err(|e| format!("Failed to stage old executable: {}", e))?;
-                if let Err(e) = fs::copy(&extracted_bin, &cur_exe) {
-                    let _ = fs::rename(&old_path, &cur_exe);
-                    return Err(format!("Failed to install new executable: {}", e));
-                }
-                let _ = Command::new("chmod").args(["+x"]).arg(&cur_exe).status();
-                let _ = Command::new(&cur_exe).spawn();
-            }
+            unix_install::install(&info, &cur_exe, &new_path, &old_path)?;
 
             if let Ok(mut st) = shared.lock() {
                 st.should_exit = true;
@@ -970,6 +1096,32 @@ mod tests {
             asset_sha256: sha.map(str::to_string),
             checksums_url: None,
         }
+    }
+
+    #[test]
+    fn test_enclosing_app_bundle() {
+        let exe = Path::new("/Applications/TASKSCOPE.app/Contents/MacOS/taskscope");
+        assert_eq!(
+            enclosing_app_bundle(exe),
+            Some(PathBuf::from("/Applications/TASKSCOPE.app"))
+        );
+        assert_eq!(
+            enclosing_app_bundle(Path::new("/Users/me/My Tools.APP/Contents/MacOS/taskscope")),
+            Some(PathBuf::from("/Users/me/My Tools.APP"))
+        );
+        assert_eq!(enclosing_app_bundle(Path::new("/usr/local/bin/taskscope")), None);
+        assert_eq!(
+            enclosing_app_bundle(Path::new("/x/TASKSCOPE/Contents/MacOS/taskscope")),
+            None
+        );
+    }
+
+    #[test]
+    fn test_remove_on_drop_cleans_file() {
+        let p = std::env::temp_dir().join(format!("taskscope-rod-{}", std::process::id()));
+        fs::write(&p, b"x").unwrap();
+        drop(RemoveOnDrop(p.clone()));
+        assert!(!p.exists());
     }
 
     #[test]
